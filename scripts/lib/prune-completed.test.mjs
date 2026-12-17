@@ -13,15 +13,8 @@ after(async () => {
 	for (const dir of tempDirs) await rm(dir, { recursive: true, force: true });
 });
 
-/** Run git in `cwd` with signing/hooks/identity forced to safe test values. */
 function git(cwd, ...args) {
-	return execFileSync('git', [
-		'-c', 'user.name=tess-test',
-		'-c', 'user.email=tess@example.invalid',
-		'-c', 'commit.gpgsign=false',
-		'-c', 'core.hooksPath=',
-		...args,
-	], { cwd, encoding: 'utf-8' });
+	return execFileSync('git', args, { cwd, encoding: 'utf-8' });
 }
 
 /** A throwaway git repo with a `tickets/complete/` folder. */
@@ -29,6 +22,12 @@ async function makeRepo() {
 	const dir = await mkdtemp(join(tmpdir(), 'tess-prune-test-'));
 	tempDirs.push(dir);
 	git(dir, 'init', '-q');
+	// Repo-local, not `-c` flags: the code under test runs its own `git commit` here
+	// and must not fall back to the machine's identity, signing or hooks.
+	git(dir, 'config', 'user.name', 'tess-test');
+	git(dir, 'config', 'user.email', 'tess@example.invalid');
+	git(dir, 'config', 'commit.gpgsign', 'false');
+	git(dir, 'config', 'core.hooksPath', '');
 	await mkdir(join(dir, 'tickets', 'complete'), { recursive: true });
 	return dir;
 }
@@ -38,13 +37,9 @@ async function commitCompleted(repo, filename, daysAgo) {
 	await writeFile(join(repo, 'tickets', 'complete', filename), `description: done\n----\nbody\n`, 'utf-8');
 	git(repo, 'add', '-A');
 	const when = new Date(Date.now() - daysAgo * 24 * 60 * 60 * 1000).toISOString();
-	execFileSync('git', [
-		'-c', 'user.name=tess-test',
-		'-c', 'user.email=tess@example.invalid',
-		'-c', 'commit.gpgsign=false',
-		'-c', 'core.hooksPath=',
-		'commit', '-q', '-m', `land ${filename}`,
-	], { cwd: repo, encoding: 'utf-8', env: { ...process.env, GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when } });
+	execFileSync('git', ['commit', '-q', '-m', `land ${filename}`], {
+		cwd: repo, encoding: 'utf-8', env: { ...process.env, GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when },
+	});
 	return git(repo, 'rev-parse', 'HEAD').trim();
 }
 
