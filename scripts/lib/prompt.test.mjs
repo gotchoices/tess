@@ -7,7 +7,7 @@ import { readBoardContext } from './board-check.mjs';
 import { buildInventory } from './garden-inventory.mjs';
 import { buildGardenPrompt, buildPrompt, projectRuleSections } from './prompt.mjs';
 import { discoverTickets } from './tickets.mjs';
-import { makeBoard, withHeader } from './test-board.mjs';
+import { git, makeBoard, withHeader } from './test-board.mjs';
 
 const CORE_RULES = '# Rules\n\nShared.\n\n<!-- stage:implement -->\nImplement only.\n<!-- /stage -->\n\n<!-- stage:review -->\nReview only.\n<!-- /stage -->\n\nClosing.\n';
 /** `CORE_RULES` as an implement-stage prompt carries it. */
@@ -211,6 +211,32 @@ test('an ordinary implement ticket gets neither the complete next-stage line nor
 
 	assert.match(prompt, /^# Next stage: review$/m);
 	assert.doesNotMatch(prompt, /Review stage skipped/);
+});
+
+test('a review ticket is given every commit of its implement pass, the resume note an interrupted run committed included', async () => {
+	const ticketsDir = await makeBoard({ implement: ['x.md'] });
+	const repo = dirname(ticketsDir);
+	const tessRoot = await tessRootBeside(ticketsDir);
+	git(repo, ['init', '-q']);
+	const commit = subject => {
+		git(repo, ['add', '-A']);
+		git(repo, ['commit', '-q', '-m', subject]);
+		return git(repo, ['rev-parse', '--short=12', 'HEAD']).trim();
+	};
+	await writeFile(join(ticketsDir, 'implement', 'x.md'), withHeader('resumed: yes'), 'utf-8');
+	await writeFile(join(repo, 'partial.js'), 'half\n', 'utf-8');
+	const note = commit('tess: timed out on x — added resume note');
+	await mkdir(join(ticketsDir, 'review'));
+	git(repo, ['mv', 'tickets/implement/x.md', 'tickets/review/x.md']);
+	const finish = commit('ticket(implement): x');
+	const [ticket] = await discoverTickets(ticketsDir, 'review', Infinity);
+
+	const prompt = await buildPrompt(ticket, tessRoot, repo);
+
+	assert.match(prompt, /all 2 of these commits, oldest first/);
+	assert.ok(prompt.includes(`- \`${note}\` tess: timed out on x — added resume note\n- \`${finish}\` ticket(implement): x`));
+	assert.ok(prompt.includes(`git show ${note} ${finish}`));
+	assert.ok(prompt.indexOf('## The implement stage\'s commits') > prompt.indexOf('## End'));
 });
 
 test('a ticket that still carries a human\'s answer is told the answer in words, late in the prompt, in whatever stage it was sent to', async () => {

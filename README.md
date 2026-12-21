@@ -694,7 +694,7 @@ If the incomplete ticket is no longer present (e.g., it was manually moved), the
 
 ### Idle-timeout retries
 
-If the agent goes idle for too long (10 minutes with no output), the runner kills it and retries the same ticket once with a resume note pointing at the prior run's log. If the retry also times out, the runner commits a resume note to the ticket and moves on to the next one rather than aborting the whole batch — so an unattended run can finish the rest of the queue and you can pick up the timed-out ticket on the next invocation.
+If the agent goes idle for too long (10 minutes with no output), the runner kills it and retries the same ticket once with a resume note pointing at the prior run's log. If the retry also times out, the runner commits a resume note to the ticket and moves on to the next one rather than aborting the whole batch — so an unattended run can finish the rest of the queue and you can pick up the timed-out ticket on the next invocation. That commit carries the agent's partial work as well, so a review prompt lists every commit of the implement stage, resume notes and salvages included, not only the last `ticket(implement):` commit.
 
 ## Clean Working Tree
 

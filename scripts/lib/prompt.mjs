@@ -24,6 +24,7 @@ import { DECISION_DONE, DECISION_OTHER, optionFor, parseBrief } from './brief.mj
 import { RULES_DIR, readProjectRules } from './project-rules.mjs';
 import { detectSearch } from './detect-search.mjs';
 import { boardCheckLines, inventoryText, releaseSummary } from './garden-inventory.mjs';
+import { stageCommits } from './stage-commits.mjs';
 
 /**
  * Build the full prompt for a ticket.
@@ -72,6 +73,10 @@ export async function buildPrompt(ticket, tessRoot, repoRoot, prereqNotes = []) 
 		);
 	}
 
+	if (ticket.stage === 'review') {
+		const commits = await stageCommits(join(repoRoot, 'tickets'), ticket.slug, 'implement');
+		sections.push(...implementCommitsSection(ticket.slug, commits));
+	}
 	if (bypassesReview(ticket)) sections.push(...reviewSkipSection());
 	if (ticket.decision) sections.push(...decisionSection(content));
 
@@ -85,6 +90,35 @@ export async function buildPrompt(ticket, tessRoot, repoRoot, prereqNotes = []) 
 	);
 
 	return sections.join('\n');
+}
+
+/**
+ * Told to a review agent: the implement stage's commits, which the review rules
+ * say to read first.  The runner lists them because an interrupted implement run
+ * leaves part of the change in a resume-note or salvage commit, which a search
+ * for the last `ticket(implement):` commit never finds (lib/stage-commits.mjs).
+ */
+function implementCommitsSection(slug, commits) {
+	const heading = ['', '## The implement stage\'s commits (listed by the runner)', ''];
+	if (commits.length === 0) {
+		return [
+			...heading,
+			`The runner found no implement-stage commit for \`${slug}\` in this checkout's history. Find the change by hand (\`git log -F --grep=${slug} --format='%h %s'\`), and say in your review findings how you found it.`,
+			'',
+		];
+	}
+	const hashes = commits.map(commit => commit.hash.slice(0, 12));
+	return [
+		...heading,
+		commits.length === 1
+			? 'The change under review is this one commit:'
+			: `The change under review is all ${commits.length} of these commits, oldest first. An interrupted run left part of the change in the earlier ones, and the last shows only what the resumed run changed:`,
+		'',
+		...commits.map((commit, i) => `- \`${hashes[i]}\` ${commit.subject}`),
+		'',
+		`Read ${commits.length === 1 ? 'it' : 'every one'}: \`git show ${hashes.join(' ')}\`.`,
+		'',
+	];
 }
 
 /**
