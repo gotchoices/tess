@@ -20,7 +20,7 @@
 
 import { readdir, unlink } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { appendTombstones, tombstonePath } from './tombstones.mjs';
 import { parseSlug } from './tickets.mjs';
 
@@ -29,7 +29,7 @@ export const DEFAULT_PRUNE_AGE_DAYS = 30;
 /**
  * Landing commit for a tracked path: `{ epoch, commit }` where `epoch` is the
  * commit time in unix seconds.  Null when the path is untracked or unknown.
- * One `git log` per ticket covers both the age check and the tombstone.
+ * One `git log` covers both the age check and the tombstone.
  */
 function lastCommit(path, cwd) {
 	try {
@@ -40,6 +40,22 @@ function lastCommit(path, cwd) {
 		return Number.isFinite(epoch) && commit ? { epoch, commit } : null;
 	} catch {
 		return null;
+	}
+}
+
+/**
+ * Names in `dir` that a commit since `sinceEpoch` touched.  Their landing commit is at least
+ * that recent, so the sweep need not date them: this is one `git log` over the window, where
+ * dating costs one per ticket (0.7 s against over two minutes for 1,403 tickets, 2026-12-24).
+ * It only ever excuses a ticket from `lastCommit`, which still decides every removal, so a
+ * name it misses costs time and nothing else.  Empty when git cannot answer.
+ */
+function touchedSince(dir, sinceEpoch) {
+	try {
+		const args = ['log', `--since=${sinceEpoch}`, '--format=', '--name-only', '--no-renames', '--relative', '-z', '--', '.'];
+		return new Set(execFileSync('git', args, { cwd: dir, encoding: 'utf-8', maxBuffer: 256 * 1024 * 1024 }).split('\0'));
+	} catch {
+		return new Set();
 	}
 }
 
@@ -86,9 +102,10 @@ export async function pruneCompletedTickets(ticketsDir, repoRoot, { maxAgeDays =
 	}
 
 	const cutoffEpoch = Math.floor(Date.now() / 1000) - maxAgeDays * 24 * 60 * 60;
+	const recent = touchedSince(completeDir, Math.ceil(cutoffEpoch));
 	const stale = [];
 	for (const entry of entries) {
-		if (!entry.endsWith('.md')) continue;
+		if (!entry.endsWith('.md') || recent.has(entry)) continue;
 		const path = join(completeDir, entry);
 		const landing = lastCommit(path, repoRoot);
 		if (landing == null) continue;        // untracked or unknown age — leave it

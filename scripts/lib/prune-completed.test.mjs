@@ -88,6 +88,39 @@ test('a fresh completed ticket is neither pruned nor tombstoned', async () => {
 	assert.deepEqual(await readdir(ticketsDir), ['complete']);
 });
 
+test('an old ticket edited since is kept, whatever its name holds, and the old one beside it goes', async () => {
+	const repo = await makeRepo();
+	const ticketsDir = join(repo, 'tickets');
+	for (const name of ['edited since.md', 'Größe.md', 'untouched.md']) await commitCompleted(repo, name, 60);
+	for (const name of ['edited since.md', 'Größe.md']) {
+		await writeFile(join(ticketsDir, 'complete', name), 'description: done\n----\nreworded\n', 'utf-8');
+	}
+	git(repo, 'commit', '-q', '-a', '-m', 'reword');
+
+	const result = await pruneCompletedTickets(ticketsDir, repo, { maxAgeDays: 30, noCommit: true });
+
+	assert.deepEqual(result.files, ['untouched.md']);
+	assert.deepEqual((await readdir(join(ticketsDir, 'complete'))).sort(), ['Größe.md', 'edited since.md']);
+});
+
+test('fresh tickets are ruled out by one git process, not one each', async () => {
+	const repo = await makeRepo();
+	const ticketsDir = join(repo, 'tickets');
+	await commitCompleted(repo, 'old.md', 60);
+	for (let i = 0; i < 5; i++) await commitCompleted(repo, `fresh-${i}.md`, 1);
+
+	const trace = join(repo, '.git', 'trace2.json');
+	process.env.GIT_TRACE2_EVENT = trace;
+	try {
+		await pruneCompletedTickets(ticketsDir, repo, { maxAgeDays: 30, dryRun: true });
+	} finally {
+		delete process.env.GIT_TRACE2_EVENT;
+	}
+
+	const started = (await readFile(trace, 'utf-8')).split('\n').filter(line => line.includes('"event":"start"'));
+	assert.equal(started.length, 2, 'one log for the window, one to date old.md');
+});
+
 test('a dry run reports the prune without deleting the ticket or writing a tombstone', async () => {
 	const repo = await makeRepo();
 	const ticketsDir = join(repo, 'tickets');
