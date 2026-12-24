@@ -77,7 +77,7 @@ TODO
 - Write integration tests
 ```
 
-`prereq:` lists slugs of other tickets that must land (advance stage) first — no sequence prefix, no `.md` extension, since the sequence can change. The runner topologically sorts each stage to respect these edges and errors on cycles or sequence numbers that violate them.
+`prereq:` lists slugs of other tickets that must land (advance stage) first — no sequence prefix, no `.md` extension, since the sequence can change. The runner topologically sorts each stage to respect these edges and errors on cycles. Where a prereq has a later sequence number than its dependent, the prereq still runs first, at its own number, and the runner warns at start.
 
 **Cross-stage prereqs.** Prereqs are resolved across the whole pipeline, not just the current stage. The runner ranks stages as `backlog (0) < fix = plan (1) < implement (2) < review (3) < complete (4)` and treats a prereq as *satisfied* only when it sits in a strictly later rank than its dependent (same-stage ordering is enforced by topo sort). Practical effect:
 
@@ -761,7 +761,7 @@ The runner deletes the report afterwards and commits any resulting changes as `t
 - **Agent-owned transitions** — The agent creates and deletes ticket files; the runner handles commits
 - **Commit per ticket** — Clean git history for human review between runs
 - **Sequence-driven** — Tickets processed lowest-sequence-first within each stage (optional prefix; unnumbered tickets trail numbered ones; a same-sequence tie goes to the ticket that has waited longest in the stage)
-- **Prereq-aware** — `prereq:` edges topologically sort tickets within a stage and gate them across stages by pipeline rank; conflicts with explicit sequence numbers fail fast
+- **Prereq-aware** — `prereq:` edges topologically sort tickets within a stage and gate them across stages by pipeline rank; an edge outranks a sequence number that contradicts it, and a cycle fails fast
 - **Non-interactive** — Batch processing with human review between runs
 
 ## Ticket Format Migration

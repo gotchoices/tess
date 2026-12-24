@@ -80,10 +80,9 @@ const MAX_STALE_SKIPS = 64;
  * Rebuild the live queue: discover each processing stage in `--stages` order,
  * topo-sort within the stage (prereq before dependent, then sequence), and
  * concatenate preserving cross-stage priority. Mirrors run.mjs's snapshot
- * builder, but runs fresh every iteration. A mid-run cycle or sequence conflict
- * introduced by an agent degrades that one stage to sequence order with a
- * warning rather than aborting the run (run.mjs already rejected any cycle
- * present at startup).
+ * builder, but runs fresh every iteration. A mid-run cycle introduced by an
+ * agent degrades that one stage to sequence order with a warning rather than
+ * aborting the run (run.mjs already rejected any cycle present at startup).
  */
 async function buildQueue(ticketsDir, stages) {
 	const queue = [];

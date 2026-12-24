@@ -27,7 +27,7 @@ import {
 	stageOverrunFor,
 } from './tickets.mjs';
 import { TOMBSTONE_FILE } from './tombstones.mjs';
-import { topoSortAndCheck } from './topo.mjs';
+import { sequenceConflicts, topoSortAndCheck } from './topo.mjs';
 import { commitAt, git, makeBoard, withHeader } from './test-board.mjs';
 
 const ticket = (slug, stage, prereqs) => ({ slug, stage, prereqs, file: `${slug}.md` });
@@ -212,6 +212,29 @@ test('same-sequence tickets queue oldest arrival in the stage first, an uncommit
 	const expected = ['numbered', 'zeta', 'alpha', 'mid'];
 	assert.deepEqual(discovered.map(t => t.slug), expected);
 	assert.deepEqual(topoSortAndCheck(discovered).map(t => t.slug), expected);
+});
+
+// DESIGN.md Q13, amended 2026-12-24: a prereq edge outranks a sequence number that contradicts it.
+test('a prereq numbered after its dependent still runs first, and is reported as a conflict; a cycle is an error', async () => {
+	const ticketsDir = await makeBoard({
+		implement: [
+			['2-urgent.md', withHeader('prereq: groundwork')],
+			['3-groundwork.md', withHeader()],
+			['1-first.md', withHeader()],
+			['4-last.md', withHeader('prereq: urgent, unnumbered')],
+			['unnumbered.md', withHeader()],
+		],
+	});
+	const discovered = await discoverTickets(ticketsDir, 'implement', Infinity);
+
+	assert.deepEqual(topoSortAndCheck(discovered).map(t => t.slug), ['first', 'groundwork', 'urgent', 'unnumbered', 'last']);
+	assert.deepEqual(
+		sequenceConflicts(discovered).map(({ prereq, dependent }) => [prereq.file, dependent.file]),
+		[['3-groundwork.md', '2-urgent.md']],
+	);
+
+	const cyclic = discovered.map(t => (t.slug === 'groundwork' ? { ...t, prereqs: ['urgent'] } : t));
+	assert.throws(() => topoSortAndCheck(cyclic), /Cycle detected.*2-urgent\.md.*3-groundwork\.md/);
 });
 
 test('a discovered ticket carries its target: and its header region', async () => {

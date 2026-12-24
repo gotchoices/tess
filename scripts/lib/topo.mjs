@@ -3,12 +3,35 @@
  *
  * Tickets may declare `prereq: <slug>` pointing at other tickets that must land
  * first.  Within the snapshot, we verify the DAG and sort so prereqs run before
- * dependents.  Explicit sequence numbers that conflict with a prereq edge (prereq
- * has a larger sequence than its dependent) are a hard error — the human needs
- * to re-number.  Cycles are also a hard error.
+ * dependents.  A prereq edge is a fact and a sequence number a preference, so
+ * the edge wins where the two disagree (`sequenceConflicts` lists those pairs).
+ * Cycles are a hard error.
  */
 
 import { byQueueOrder } from './tickets.mjs';
+
+/** Every prereq edge whose two ends are both in `tickets`, as `{ prereq, dependent }`. */
+function prereqEdges(tickets) {
+	const bySlug = new Map();
+	for (const t of tickets) {
+		// If two tickets in the batch share a slug (different stages), index by
+		// the first-seen copy; prereqs resolve to whichever is present.
+		if (!bySlug.has(t.slug)) bySlug.set(t.slug, t);
+	}
+	return tickets.flatMap(dependent => dependent.prereqs
+		.map(ref => ({ prereq: bySlug.get(ref), dependent }))
+		.filter(({ prereq }) => prereq && prereq !== dependent));  // a prereq outside the snapshot is likely complete already
+}
+
+/**
+ * The prereq edges whose sequence numbers say the opposite: the prereq carries
+ * the later one.  Harmless to the order, since the sort follows the edge, but
+ * the dependent then waits for its prereq's turn, so a runner names them once.
+ */
+export function sequenceConflicts(tickets) {
+	return prereqEdges(tickets).filter(({ prereq, dependent }) =>
+		prereq.sequence != null && dependent.sequence != null && prereq.sequence > dependent.sequence);
+}
 
 /**
  * Kahn's algorithm, picking among ready tickets in in-stage queue order
@@ -17,29 +40,12 @@ import { byQueueOrder } from './tickets.mjs';
  */
 export function topoSortAndCheck(tickets) {
 	const position = new Map(tickets.map((t, i) => [t, i]));
-	const bySlug = new Map();
-	for (const t of tickets) {
-		// If two tickets in the batch share a slug (different stages), index by
-		// the first-seen copy; prereqs resolve to whichever is present.
-		if (!bySlug.has(t.slug)) bySlug.set(t.slug, t);
-	}
 	const graph = new Map(tickets.map(t => [t, []]));        // prereq-ticket → dependent-tickets
 	const indegree = new Map(tickets.map(t => [t, 0]));
 
-	for (const t of tickets) {
-		for (const ref of t.prereqs) {
-			const pt = bySlug.get(ref);
-			if (!pt || pt === t) continue;  // prereq outside snapshot (likely already complete) — ignore
-			graph.get(pt).push(t);
-			indegree.set(t, indegree.get(t) + 1);
-			if (pt.sequence != null && t.sequence != null && pt.sequence > t.sequence) {
-				throw new Error(
-					`Sequence conflict: "${pt.file}" (seq ${pt.sequence}) is a prereq of ` +
-					`"${t.file}" (seq ${t.sequence}) but has a later sequence number. ` +
-					`Re-number so the prereq comes first.`
-				);
-			}
-		}
+	for (const { prereq, dependent } of prereqEdges(tickets)) {
+		graph.get(prereq).push(dependent);
+		indegree.set(dependent, indegree.get(dependent) + 1);
 	}
 
 	const queue = tickets.filter(t => indegree.get(t) === 0);

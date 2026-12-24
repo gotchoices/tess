@@ -506,6 +506,8 @@ Separately, the pipeline had no good place to park speculative specs. `blocked/`
 
 **Decision:** Resolved — `prereq:` replaces `dependencies:`; references use slug only; `backlog/` is a new stage (parked by default). All three changes ship together as format v2 (see Q12 for the version-file mechanism).
 
+**Amended 2026-12-24:** a sequence number that contradicts a `prereq:` edge is a warning at start, not an error. The edge is a fact and the number a preference, and the sort follows the edge either way. As an error it stopped a runner that restarts itself on a new version: on SiteCAD, a ticket numbered 2 whose prereq was numbered 3 kept one of three runners down for half an hour. A cycle is still an error, because no order satisfies it.
+
 ---
 
 ### Q14: Same-sequence tickets within a stage — what breaks the tie?

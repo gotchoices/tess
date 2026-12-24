@@ -43,7 +43,7 @@ import { fileURLToPath } from 'node:url';
 
 import { discoverTickets, formatSeq, indexAllTickets, prereqNotes, resolvePrereqs, firstUnsatisfied, boardLocation, findTransitiveBlocker, inShard, inOnly, shardGuard, KNOWN_STAGES } from './lib/tickets.mjs';
 import { checkBoard, readBoardContext, ticketProblems } from './lib/board-check.mjs';
-import { topoSortAndCheck } from './lib/topo.mjs';
+import { sequenceConflicts, topoSortAndCheck } from './lib/topo.mjs';
 import { readAndClearInProgress, readInProgress, addResumeNote } from './lib/state.mjs';
 import { ensureLogsDir, pruneOldLogs } from './lib/logging.mjs';
 import { watchCodeVersion } from './lib/code-version.mjs';
@@ -195,6 +195,10 @@ async function main() {
 		} catch (err) {
 			console.error(`\n[runner] ${err.message}`);
 			process.exit(1);
+		}
+		// A warning: tickets get renumbered while runners are up, and a runner that restarts itself must come back.
+		for (const { prereq, dependent } of sequenceConflicts(bucket)) {
+			console.warn(`[runner] warning: "${prereq.file}" is a prereq of "${dependent.file}" and has the later number. It runs first, at its own number, and "${dependent.file}" waits for it; re-number one if that is too late.`);
 		}
 	}
 	allTickets.length = 0;
