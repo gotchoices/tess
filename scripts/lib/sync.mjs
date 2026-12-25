@@ -121,9 +121,9 @@ export function conflictedFiles(cwd) {
 	return out.ok ? out.output.split('\n').map(s => s.trim()).filter(Boolean) : [];
 }
 
-/** One line of `format` per commit in `range`, oldest first, only those touching `path` when it is given. */
-function commitLines(cwd, range, format, path) {
-	const out = tryGit(cwd, ['log', '--reverse', `--format=${format}`, range, ...(path ? ['--', path] : [])]);
+/** One line of `format` per commit in `range`, oldest first, only those touching one of `paths` when any is given. */
+function commitLines(cwd, range, format, ...paths) {
+	const out = tryGit(cwd, ['log', '--reverse', `--format=${format}`, range, ...(paths.length > 0 ? ['--', ...paths] : [])]);
 	return out.ok ? out.output.split('\n').map(s => s.trim()).filter(Boolean) : [];
 }
 
@@ -297,15 +297,30 @@ function carriedEditSection({ path, commits, diff }) {
 }
 
 /**
+ * Where the parent of the commit being replayed holds an unmerged ticket, given its stage 1
+ * index entry: the same path, or another number in the same folder when the editing side also renumbered
+ * the file, which git pairs as a rename and reports on the new number. Null when that folder has
+ * no such ticket.
+ */
+function pathInParent({ repoRoot }, { sha, path, rel }) {
+	const folder = path.slice(0, path.lastIndexOf('/') + 1);
+	const tree = tryGit(repoRoot, ['ls-tree', '-z', 'REBASE_HEAD~1', '--', folder]);
+	if (!tree.ok) return null;
+	const entries = tree.output.split('\0').map(line => line.match(/^\d+ blob ([0-9a-f]+)\t(.+)$/)).filter(Boolean);
+	return entries.find(([, blob, at]) => blob === sha && parseSlug(at.slice(folder.length)) === parseSlug(rel))?.[2] ?? null;
+}
+
+/**
  * The ticket files in conflict because one side edited them and the other deleted them, almost
  * always by ending a stage: `{ path, rel, commits, diff, deletedBy, successors, home }`. `commits`
  * made the edit, `successors` are the index entries of the tickets that replaced the file, and
  * `home` is the one the edit belongs in, or null when choosing it takes judgment: the ticket was
  * split, finished or dropped, or its new file is in conflict itself.
  *
- * The path has to be in the commit being replayed's parent. When both sides moved the ticket, git
- * can pair one move as a rename and report the same index shape on the *new* path; neither side
- * edited an old copy there, so it is left to the resolve agent like any other conflict.
+ * The ticket has to be in the same folder in the commit being replayed's parent (`pathInParent`).
+ * When both sides moved the ticket, git can pair one move as a rename and report the same index
+ * shape on the *new* path; neither side edited an old copy there, so it is left to the resolve
+ * agent like any other conflict. So is a file that was renumbered and not edited: nothing to carry.
  */
 function editedWhileDeleted(ctx, { mergeBase, upstreamSha }) {
 	const { repoRoot } = ctx;
@@ -317,17 +332,18 @@ function editedWhileDeleted(ctx, { mergeBase, upstreamSha }) {
 		const theirs = index.find(e => e.path === path && e.stage === 2);
 		const ours = index.find(e => e.path === path && e.stage === 3);
 		if (Boolean(theirs) === Boolean(ours)) return [];
-		const inParent = tryGit(repoRoot, ['rev-parse', `REBASE_HEAD~1:${path}`]);
-		if (!inParent.ok || inParent.output.trim() !== sha) return [];
+		const before = pathInParent(ctx, { sha, path, rel });
+		const diff = changedLines(repoRoot, sha, (theirs ?? ours).sha);
+		if (!before || !diff) return [];
 
 		// Our own commit is named by its subject alone: the rebase is about to give it another hash.
-		const commits = theirs ? commitLines(repoRoot, theirRange, '`%h` %s', path) : commitLines(repoRoot, ourRange, '%s', path);
-		const { closure, commits: deletedBy } = splitOf(ticketChanges(ctx, theirs ? ourRange : theirRange), rel);
+		const commits = theirs ? commitLines(repoRoot, theirRange, '`%h` %s', before, path) : commitLines(repoRoot, ourRange, '%s', before, path);
+		const { closure, commits: deletedBy } = splitOf(ticketChanges(ctx, theirs ? ourRange : theirRange), ticketPath(before, ticketsPrefix(ctx)));
 		const slug = parseSlug(rel);
 		const successors = index.filter(e => e.path !== path && e.stage !== 1 && (parseSlug(e.rel) === slug || closure.has(parseSlug(e.rel))));
 		const sameSlug = successors.filter(e => e.stage === 0 && parseSlug(e.rel) === slug);
 		const home = sameSlug.length === 1 && !sameSlug[0].rel.startsWith('complete/') ? sameSlug[0] : null;
-		return [{ path, rel, commits, diff: changedLines(repoRoot, sha, (theirs ?? ours).sha), deletedBy, successors, home }];
+		return [{ path, rel, commits, diff, deletedBy, successors, home }];
 	});
 }
 

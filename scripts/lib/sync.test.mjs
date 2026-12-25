@@ -324,6 +324,22 @@ test('our edit of a ticket the upstream moved on is carried too, a removed line 
 	assertCarried(readTicket(clone, 'review/2-x.md'), handoff('implement'), 'ticket(review): y', ['-Second requirement.']);
 });
 
+test('an edit that also renumbered the ticket file is carried', async (t) => {
+	// git pairs the renumbering as a rename and reports modify/delete on the new number, a path our
+	// commit never had.
+	const origin = makeBareOrigin(t);
+	const clone = makeEditRace(t, origin, {
+		theirs: dir => advance(dir, 'implement/x.md', { 'implement/1-x.md': `${TICKET_X}Third requirement.\n` }, 'tickets: x goes first'),
+		ours: dir => advance(dir, 'implement/x.md', { 'review/x.md': handoff('implement') }, 'ticket(implement): x'),
+	});
+
+	const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: noResolver });
+
+	assert.equal(result.outcome, 'pushed');
+	assert.deepEqual(originFiles(origin), ['tickets/review/x.md']);
+	assert.match(readTicket(clone, 'review/x.md'), /^\+Third requirement\.$/m);
+});
+
 test('a code conflict beside the ticket goes to the resolve turn alone', async (t) => {
 	const origin = makeBareOrigin(t);
 	const clone = makeEditRace(t, origin, {
