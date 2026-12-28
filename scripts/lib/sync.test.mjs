@@ -242,6 +242,14 @@ test('syncAfterTicket distrusts an exit-0 resolver that left conflict markers un
 
 const CARRIED_HEADING = '## Added while this stage was running, may not be built';
 const TICKET_X = 'description: x\n----\nFirst requirement.\nSecond requirement.\n';
+/** An edit of `TICKET_X` that leaves too little of it for git to see a rename. */
+const REWRITTEN_X = 'description: what x is really for\nfiles: c.mjs, d.mjs\n----\nEverything said here before is replaced.\nThird requirement.\n';
+/** Long enough that git sees a rename when a stage moves it and changes one line of it (`builtX`). */
+const LONG_X = 'description: x\nfiles: a.mjs\n----\nFirst requirement.\nSecond requirement.\nThe limit is forty.\nNothing else changes.\nThe readme says so.\n';
+/** What a stage makes of `LONG_X` that rewrites one requirement's line. */
+const builtX = which => LONG_X.replace(`${which} requirement.`, `${which} requirement: built and tested.`);
+/** An edit of `LONG_X` that conflicts with `builtX('Second')`. */
+const BESIDE_SECOND = LONG_X.replace('Second requirement.\n', 'Second requirement.\nThird requirement.\n');
 /** What a stage writes for its successor: too little in common with `TICKET_X` for git to see a rename. */
 const handoff = stage => `description: ${stage} of x\nfiles: a.mjs, b.mjs\n----\n# What the ${stage} handoff says\n\nBuilt and tested; three gaps are listed below.\n`;
 
@@ -269,6 +277,9 @@ const editX = (text, message = 'tickets: x gains a requirement') => dir => {
 	commit(dir, message);
 };
 
+/** Commit `text` as `implement/1-x.md` in place of `implement/x.md`. */
+const renumberX = text => dir => advance(dir, 'implement/x.md', { 'implement/1-x.md': text }, 'tickets: x gains a requirement');
+
 const readTicket = (dir, path) => readFileSync(join(dir, 'tickets', path), 'utf-8');
 const originFiles = originDir => run(originDir, 'git ls-tree -r --name-only dev -- tickets').trim().split('\n').filter(f => !f.includes('/.logs/'));
 
@@ -289,6 +300,20 @@ function assertCarried(file, before, source, diff, fence = '```') {
 
 async function noResolver() {
 	throw new Error('no resolve turn should run');
+}
+
+/** The new ticket a deciding turn files for the edit made at `path`. */
+const refiled = path => ({ 'fix/x-third-requirement.md': `description: y\n----\nAdded to \`tickets/${path}\` as it was finished: the third requirement.\n` });
+
+/** A deciding turn that writes `refiled(path)`, and the prompts it was given. */
+function refilingResolver(path) {
+	const prompts = [];
+	const resolver = async (_agent, prompt, cwd) => {
+		prompts.push(prompt);
+		for (const [name, content] of Object.entries(refiled(path))) writeFile(cwd, `tickets/${name}`, content);
+		return { exitCode: 0 };
+	};
+	return { resolver, prompts };
 }
 
 test('an upstream edit of a ticket our stage moved on is carried into the new file with no resolve turn', async (t) => {
@@ -367,45 +392,85 @@ test('a code conflict beside the ticket goes to the resolve turn alone', async (
 	assert.match(readTicket(clone, 'review/x.md'), /^\+Third requirement\.$/m);
 });
 
-/** Each case leaves the edit no single live file: `to` is what our stage wrote in place of `implement/x.md`, and `keep` is what a resolve turn writes to keep the edit. */
+/**
+ * Each case leaves the edit no ticket the runner can put it in by itself. `edit` is the upstream's
+ * edit of a ticket that held `seed`, and leaves it at `path`; `to` is what our stage wrote in place
+ * of `implement/x.md`; `keep` is what a deciding turn writes to keep the edit.
+ */
 const NEEDS_JUDGMENT = [
 	{
 		name: 'finished',
 		to: { 'complete/x.md': handoff('review') },
-		keep: { 'fix/x-third-requirement.md': 'description: y\n----\nAdded to `tickets/implement/x.md` as it was finished: the third requirement.\n' },
+		keep: refiled('implement/x.md'),
 	},
 	{
 		name: 'split',
 		to: { 'implement/x-one.md': 'description: one\n----\nThe first half.\n', 'implement/x-two.md': 'description: two\n----\nThe second half.\n' },
 		keep: { 'implement/x-two.md': 'description: two\n----\nThe second half.\n\nFrom `tickets/implement/x.md`: the third requirement.\n' },
 	},
+	{
+		// regression: SiteCAD, 2026-11 — git took the move for a rename and merged three edits into
+		// finished tickets, with no conflict and no turn.
+		name: 'finished, with most of its text kept',
+		seed: LONG_X,
+		edit: editX(`${LONG_X}Third requirement.\n`),
+		to: { 'complete/x.md': builtX('First') },
+		keep: refiled('implement/x.md'),
+	},
+	{
+		name: 'finished, by an edit that renumbered and rewrote the file',
+		edit: renumberX(REWRITTEN_X),
+		path: 'implement/1-x.md',
+		to: { 'complete/x.md': handoff('review') },
+		keep: refiled('implement/1-x.md'),
+	},
+	{
+		name: 'finished, with the edit beside a line the stage changed',
+		seed: LONG_X,
+		edit: editX(BESIDE_SECOND),
+		to: { 'complete/x.md': builtX('Second') },
+		keep: refiled('implement/x.md'),
+	},
+	{
+		name: 'finished, with most of its text kept, by an edit that also renumbered it',
+		seed: LONG_X,
+		edit: renumberX(`${LONG_X}Third requirement.\n`),
+		path: 'implement/1-x.md',
+		to: { 'complete/x.md': builtX('First') },
+		keep: refiled('implement/1-x.md'),
+	},
 ];
-for (const { name, to, keep } of NEEDS_JUDGMENT) {
+for (const { name, seed = TICKET_X, edit = editX(`${TICKET_X}Third requirement.\n`), path: editedPath = 'implement/x.md', to, keep } of NEEDS_JUDGMENT) {
 	const makeCase = (t, origin) => makeEditRace(t, origin, {
-		theirs: editX(`${TICKET_X}Third requirement.\n`),
+		seed: { 'tickets/implement/x.md': seed },
+		theirs: edit,
 		ours: dir => advance(dir, 'implement/x.md', to, 'ticket(implement): x'),
 	});
 
-	test(`a resolve turn that only removes the old copy of a ${name} ticket is refused`, async (t) => {
+	test(`a deciding turn that writes nothing for the edit is refused: ticket ${name}`, async (t) => {
 		const origin = makeBareOrigin(t);
 		const clone = makeCase(t, origin);
 		const localHead = headSha(clone);
+		const ctx = makeCtx(clone);
+		ctx.syncConsecutiveFailures = MAX_CONSECUTIVE_SYNC_FAILURES - 1; // so that this one failure records its reason
 
-		const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: removingResolver('tickets/implement/x.md') });
+		const result = await syncAfterTicket(ctx, { ticket: fakeTicket, agentRunner: lyingResolver });
 
-		assert.equal(result.outcome, 'failed');
+		assert.equal(result.outcome, 'blocked');
+		assert.ok(result.record.reason.includes(`tickets/${editedPath}`), result.record.reason);
 		assert.equal(headSha(clone), localHead, 'local commit preserved, not rewritten');
 		assert.deepEqual(originLog(origin), ['seed', 'tickets: x gains a requirement'], 'nothing pushed');
 	});
 
-	test(`a resolve turn that writes the edit of a ${name} ticket elsewhere is accepted, though left unstaged`, async (t) => {
+	test(`a deciding turn that writes the edit elsewhere is accepted, though left unstaged: ticket ${name}`, async (t) => {
 		const origin = makeBareOrigin(t);
 		const clone = makeCase(t, origin);
 		let prompt = '';
 		const resolver = async (_agent, p, cwd) => {
 			prompt = p;
+			for (const [path, content] of Object.entries(to)) assert.equal(readTicket(cwd, path), content, `${path} is what the stage wrote`);
 			for (const [path, content] of Object.entries(keep)) writeFile(cwd, `tickets/${path}`, content);
-			return await removingResolver('tickets/implement/x.md')(_agent, p, cwd);
+			return { exitCode: 0 };
 		};
 
 		const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: resolver });
@@ -413,11 +478,130 @@ for (const { name, to, keep } of NEEDS_JUDGMENT) {
 		assert.equal(result.outcome, 'pushed');
 		assert.match(prompt, /^\+Third requirement\.$/m);
 		for (const path of Object.keys(to)) assert.ok(prompt.includes(`\`tickets/${path}\``), `the prompt says where the ticket went: ${path}`);
-		for (const [path, content] of Object.entries(keep)) assert.equal(run(origin, `git show dev:tickets/${path}`), content);
+		const expected = { ...to, ...keep };
+		assert.deepEqual(originFiles(origin), Object.keys(expected).map(path => `tickets/${path}`).sort());
+		for (const [path, content] of Object.entries(expected)) assert.equal(run(origin, `git show dev:tickets/${path}`), content);
 	});
 }
 
-test('two unpushed moves of one ticket: the first round carries the edit, the second asks a resolve turn about the carried section', async (t) => {
+test('our edit of a ticket the upstream finished goes to a deciding turn', async (t) => {
+	const origin = makeBareOrigin(t);
+	const clone = makeEditRace(t, origin, {
+		seed: { 'tickets/implement/x.md': LONG_X },
+		theirs: dir => advance(dir, 'implement/x.md', { 'complete/x.md': builtX('First') }, 'ticket(review): x'),
+		ours: editX(`${LONG_X}Third requirement.\n`, 'ticket(review): y'),
+	});
+	const { resolver, prompts } = refilingResolver('implement/x.md');
+
+	const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: resolver });
+
+	assert.equal(result.outcome, 'pushed');
+	assert.equal(prompts.length, 1);
+	assert.match(prompts[0], /^\+Third requirement\.$/m);
+	assert.deepEqual(originFiles(origin), ['tickets/complete/x.md', 'tickets/fix/x-third-requirement.md']);
+	assert.equal(readTicket(clone, 'complete/x.md'), builtX('First'));
+});
+
+test('an edit git merged into a live ticket stays there, and another ticket of the same commit gets its own carried', async (t) => {
+	const origin = makeBareOrigin(t);
+	const ticketY = TICKET_X.replace('description: x', 'description: y');
+	const clone = makeEditRace(t, origin, {
+		seed: { 'tickets/implement/x.md': LONG_X, 'tickets/implement/y.md': ticketY },
+		theirs: dir => {
+			writeFile(dir, 'tickets/implement/y.md', `${ticketY}Fourth requirement.\n`);
+			editX(`${LONG_X}Third requirement.\n`)(dir);
+		},
+		ours: dir => {
+			rmSync(join(dir, 'tickets/implement/y.md'));
+			writeFile(dir, 'tickets/review/y.md', handoff('implement'));
+			advance(dir, 'implement/x.md', { 'review/x.md': builtX('First') }, 'ticket(implement): x and y');
+		},
+	});
+
+	const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: noResolver });
+
+	assert.equal(result.outcome, 'pushed');
+	assert.equal(readTicket(clone, 'review/x.md'), `${builtX('First')}Third requirement.\n`);
+	const y = readTicket(clone, 'review/y.md');
+	assert.ok(y.startsWith(`${handoff('implement')}\n${CARRIED_HEADING}\n`), y);
+	assert.match(y, /^\+Fourth requirement\.$/m);
+});
+
+test('an edit the finishing stage had seen starts no turn', async (t) => {
+	const origin = makeBareOrigin(t);
+	const clone = makeEditRace(t, origin, {
+		theirs: editX(`${TICKET_X}Third requirement.\n`),
+		ours: dir => {
+			run(dir, 'git fetch -q origin dev');
+			run(dir, 'git cherry-pick -x FETCH_HEAD'); // `-x`: without it a pick made in the same second is the very same commit
+			advance(dir, 'implement/x.md', { 'complete/x.md': handoff('review') }, 'ticket(review): x');
+		},
+	});
+
+	const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: noResolver });
+
+	assert.equal(result.outcome, 'pushed');
+	assert.equal(readTicket(clone, 'complete/x.md'), handoff('review'));
+});
+
+test('a push that loses its race after a deciding turn does not ask about the edit again', async (t) => {
+	const origin = makeBareOrigin(t);
+	const clone = makeEditRace(t, origin, {
+		theirs: editX(`${TICKET_X}Third requirement.\n`),
+		ours: dir => advance(dir, 'implement/x.md', { 'complete/x.md': handoff('review') }, 'ticket(review): x'),
+	});
+	const third = makeClone(t, origin, 'third');
+	const { resolver, prompts } = refilingResolver('implement/x.md');
+	const racedResolver = async (...args) => {
+		writeFile(third, 'c.txt', 'c\n');
+		commit(third, 'other work');
+		run(third, 'git push -q origin dev');
+		return await resolver(...args);
+	};
+
+	const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: racedResolver });
+
+	assert.equal(result.outcome, 'pushed');
+	assert.equal(prompts.length, 1);
+	assert.ok(originLog(origin).includes('other work'));
+});
+
+test('an edit that renumbered a live ticket and rewrote most of it is carried with no turn', async (t) => {
+	const origin = makeBareOrigin(t);
+	const clone = makeEditRace(t, origin, {
+		theirs: renumberX(REWRITTEN_X),
+		ours: dir => advance(dir, 'implement/x.md', { 'review/x.md': handoff('implement') }, 'ticket(implement): x'),
+	});
+
+	const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: noResolver });
+
+	assert.equal(result.outcome, 'pushed');
+	assert.deepEqual(originFiles(origin), ['tickets/review/x.md']);
+	const x = readTicket(clone, 'review/x.md');
+	assert.ok(x.startsWith(`${handoff('implement')}\n${CARRIED_HEADING}\n`), x);
+	assert.match(x, /^\+Third requirement\.$/m);
+});
+
+test('a live ticket git merged a renumbered edit into, conflict markers included, goes back to its stage\'s text with the edit carried', async (t) => {
+	// Two new names for one file: git writes its own merge into both, so not even the stage's side of
+	// the conflict is what the stage wrote.
+	const origin = makeBareOrigin(t);
+	const clone = makeEditRace(t, origin, {
+		seed: { 'tickets/implement/x.md': LONG_X },
+		theirs: renumberX(BESIDE_SECOND),
+		ours: dir => advance(dir, 'implement/x.md', { 'review/x.md': builtX('Second') }, 'ticket(implement): x'),
+	});
+
+	const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: noResolver });
+
+	assert.equal(result.outcome, 'pushed');
+	assert.deepEqual(originFiles(origin), ['tickets/review/x.md']);
+	const x = readTicket(clone, 'review/x.md');
+	assert.ok(x.startsWith(`${builtX('Second')}\n${CARRIED_HEADING}\n`), x);
+	assert.match(x, /^\+Third requirement\.$/m);
+});
+
+test('two unpushed moves of one ticket that end in complete/ ask one deciding turn about the original edit', async (t) => {
 	const origin = makeBareOrigin(t);
 	const clone = makeEditRace(t, origin, {
 		theirs: editX(`${TICKET_X}Third requirement.\n`),
@@ -426,19 +610,14 @@ test('two unpushed moves of one ticket: the first round carries the edit, the se
 			advance(dir, 'review/x.md', { 'complete/x.md': 'Summary: the feature shipped.\n\n## Review findings\n\nNone.\n' }, 'ticket(review): x');
 		},
 	});
-	const prompts = [];
-	const resolver = async (agent, prompt, cwd) => {
-		prompts.push(prompt);
-		writeFile(cwd, 'tickets/fix/x-third-requirement.md', 'description: y\n----\nFrom `tickets/review/x.md`: the third requirement.\n');
-		run(cwd, 'git add tickets/fix/x-third-requirement.md');
-		return await removingResolver('tickets/review/x.md')(agent, prompt, cwd);
-	};
+	const { resolver, prompts } = refilingResolver('implement/x.md');
 
 	const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: resolver });
 
 	assert.equal(result.outcome, 'pushed');
 	assert.equal(prompts.length, 1);
-	assert.match(prompts[0], /^\+\+Third requirement\.$/m);
+	assert.match(prompts[0], /^\+Third requirement\.$/m);
+	assert.ok(prompts[0].includes('tickets/implement/x.md'));
 	assert.deepEqual(originFiles(origin), ['tickets/complete/x.md', 'tickets/fix/x-third-requirement.md']);
 });
 

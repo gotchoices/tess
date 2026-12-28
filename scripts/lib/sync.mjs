@@ -4,36 +4,40 @@
  * shared remote. Design: team message "tess per-ticket sync: design Nate approved" (2026-10-30).
  *
  * Flow per attempt:
- *   1. Fetch the upstream remote/branch, rebase onto it.
+ *   1. Fetch the upstream remote/branch. Read from both sides' history what no conflict will show:
+ *      ticket edits a stage ended without seeing (`unseenEdits`) and tickets split twice
+ *      (`findSplitRaces`). Rebase onto the upstream.
  *   2. Clean rebase → push. A push rejected by a racing pusher retries fetch+rebase+push a
  *      bounded number of times (MAX_PUSH_RACE_RETRIES) rather than force-pushing. A push refused
  *      by a local pre-push hook is a verdict on the commits themselves, so it is not retried: it
  *      writes `.sync-blocked` at once, with git's output as the reason. Any other push failure
  *      (network, authentication, a server-side refusal) counts toward the failure budget below.
- *   3. A conflicted rebase first settles the one shape that needs no judgment: a ticket file one
- *      side edited while the other side's stage deleted it. The runner appends the edit to the
- *      ticket's new file, under a heading of its own, and drops the old one (`carryTicketEdits`).
- *      What is still in conflict goes to one bounded agent turn per conflicting commit
- *      (runResolveAgent): it resolves the files in place, verifies the repo's own build/tests,
- *      and stops — it never runs rebase/commit/push itself. The runner trusts the agent's verdict
- *      only as far as the git state it left behind: exit 0, no remaining conflict markers AND no
- *      such ticket edit dropped (`droppedEdits`) is "resolved"; anything else is
+ *   3. In a conflicted rebase, the files of a ticket with an unseen edit go to the side that moved
+ *      it (`settleEditConflicts`); step 4 places the edit. What is still in conflict goes to one
+ *      bounded agent turn per conflicting commit (runResolveAgent): it resolves the files in
+ *      place, verifies the repo's own build/tests, and stops — it never runs rebase/commit/push
+ *      itself. The runner trusts the agent's verdict only as far as the git state it left behind:
+ *      exit 0 AND no remaining conflict markers is "resolved"; anything else is
  *      `git rebase --abort`.
- *   4. Once the rebase itself reports success — whether or not any conflict round ran — a
- *      post-rebase gate (`findDuplicateSlugs`, lib/tickets.mjs) re-reads the whole ticket board:
+ *   4. Once the rebase itself reports success — whether or not any conflict round ran — the first
+ *      gate places the unseen ticket edits (`gateUnseenEdits`): one git merged into a ticket still
+ *      being worked stays there; any other is appended to the ticket's new file under a heading of
+ *      its own; and when the ticket was finished, split or dropped, one bounded turn
+ *      (runEditDecisionAgent) decides, checked against the board (`droppedEdits`).
+ *      The next gate (`findDuplicateSlugs`, lib/tickets.mjs) re-reads the whole ticket board:
  *      a *clean, conflict-free* rebase can still replay an old add past a later delete with
  *      nothing to flag as a conflict, resurrecting a ticket file the other side had deleted. A
  *      duplicate found here gets its own bounded resolve turn (runDuplicateSlugResolveAgent); a
  *      resolve that succeeds is committed as its own commit (the agent never commits). A resolve
  *      that fails resets the working tree to its pre-rebase HEAD, exactly as a `rebase --abort`
  *      would, since there is no in-progress rebase left to abort by the time this gate runs.
- *      A second gate catches two checkouts that each split the same ticket into different
+ *      A third gate catches two checkouts that each split the same ticket into different
  *      successors: both delete the parent and add differently named files, so neither git nor the
  *      board re-read sees anything. It is detected from history *before* the rebase
  *      (`findSplitRaces`), since afterwards both sides' deletions look the same; the runner picks
  *      which split to keep (`chooseSplit`), and after the duplicate-slug gate one bounded turn
  *      (runSplitRaceResolveAgent) removes the other, verified against the board and committed the
- *      same way. Once both gates pass, a submodule checkout that sat on the gitlink the rebase
+ *      same way. Once all three pass, a submodule checkout that sat on the gitlink the rebase
  *      replaced is checked out at the new one (`followSubmodulePins`, lib/git.mjs): `git rebase`
  *      moves the gitlink and never the checkout. Last, a project that declares
  *      `sync-verify-command:` has it run when the rebase replayed code onto new upstream code
@@ -42,13 +46,13 @@
  *      (buildSyncVerifyPrompt), the command is rerun, and the turn's changes are committed as
  *      their own commit; a failure that remains resets to the pre-rebase HEAD and puts the
  *      submodule checkouts just moved back on their old pins.
- *   5. A resolve that fails (conflict, duplicate-slug, split race or verify) leaves the local commit(s) in
- *      place, unpushed, and counts toward MAX_CONSECUTIVE_SYNC_FAILURES. Once that budget is
- *      spent, `.sync-blocked` is written and the caller (run-ticket.mjs) reports a `stopped`
- *      outcome so the run ends — a human (or a fresh restart, which re-attempts via
- *      `sweepSyncBlocked`) has to look at it. A split race where both splits already have code
- *      committed skips the budget: no rebase is attempted and `.sync-blocked` is written at once,
- *      since retrying cannot choose between two sides' code.
+ *   5. A resolve that fails (conflict, ticket edit, duplicate-slug, split race or verify) leaves
+ *      the local commit(s) in place, unpushed, and counts toward MAX_CONSECUTIVE_SYNC_FAILURES.
+ *      Once that budget is spent, `.sync-blocked` is written and the caller (run-ticket.mjs)
+ *      reports a `stopped` outcome so the run ends — a human (or a fresh restart, which
+ *      re-attempts via `sweepSyncBlocked`) has to look at it. A split race where both splits
+ *      already have code committed skips the budget: no rebase is attempted and `.sync-blocked` is
+ *      written at once, since retrying cannot choose between two sides' code.
  *
  * Hard rules carried over from the design: never force-push; never resolve a conflict by taking
  * one side wholesale (see buildResolvePrompt); push only commits a verification step passed.
@@ -59,7 +63,7 @@
  * such a conflict can take are varied enough that a first cut risks mis-resolving exactly the
  * case this feature exists to get right. Those conflicts go through the resolve agent for now.
  * An edit on one side against a move on the other is not that case: the move wins and the edit is
- * kept, so step 3 settles it without choosing between two moves.
+ * kept, so steps 3 and 4 settle it without choosing between two moves.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -121,14 +125,17 @@ export function conflictedFiles(cwd) {
 	return out.ok ? out.output.split('\n').map(s => s.trim()).filter(Boolean) : [];
 }
 
-/** One line of `format` per commit in `range`, oldest first, only those touching one of `paths` when any is given. */
-function commitLines(cwd, range, format, ...paths) {
-	const out = tryGit(cwd, ['log', '--reverse', `--format=${format}`, range, ...(paths.length > 0 ? ['--', ...paths] : [])]);
+/** `["<short-sha> <subject>", ...]` for `range`, oldest first — what a conflict prompt shows for "our"/"their" commits. */
+function commitSummaries(cwd, range) {
+	const out = tryGit(cwd, ['log', '--reverse', '--format=%h %s', range]);
 	return out.ok ? out.output.split('\n').map(s => s.trim()).filter(Boolean) : [];
 }
 
-/** `["<short-sha> <subject>", ...]` for `range`, oldest first — what a conflict prompt shows for "our"/"their" commits. */
-const commitSummaries = (cwd, range) => commitLines(cwd, range, '%h %s');
+/** `[hash, subject]` of a `<short-sha> <subject>` summary. */
+function splitSummary(summary) {
+	const space = summary.indexOf(' ');
+	return [summary.slice(0, space), summary.slice(space + 1)];
+}
 
 function formatCommits(commits) {
 	return commits.length === 0 ? '  (none)' : commits.map(c => `  - ${c}`).join('\n');
@@ -154,8 +161,10 @@ function ticketPath(repoPath, prefix) {
  * `{ summary: '<short-sha> <subject>', changes: [{ status: 'A'|'D'|'M', path }] }` with `path` a
  * `ticketPath`. `--no-renames` matters: with rename detection a stage move reads as one `R` line
  * and the delete `findSplitRaces` looks for disappears.
- * NOTE: a merge commit lists no files without `--diff-merges`, so its changes are not attributed;
- * tess's sync ranges are linear. If a range ever holds merges, add `--diff-merges=first-parent`.
+ * NOTE: the upstream's range can hold merge commits. The commits a merge brought in are listed
+ * themselves (unless it kept nothing of their tickets), but the merge lists no files, so what it
+ * changed on its own, by resolving a conflict say, is missed. If that ever hides a split or a
+ * move, add a `--diff-merges=` mode.
  */
 function ticketChanges(ctx, range) {
 	const prefix = ticketsPrefix(ctx);
@@ -170,6 +179,34 @@ function ticketChanges(ctx, range) {
 		});
 		return { summary: summary.trim(), changes };
 	});
+}
+
+/** `<stage>/<slug>`, or `backlog/<folder>/<slug>`: a ticket's place on the board, whatever its number. */
+const ticketLabel = rel => `${rel.slice(0, rel.lastIndexOf('/'))}/${parseSlug(rel)}`;
+
+const isFinished = rel => rel.startsWith('complete/');
+
+/**
+ * What became of each ticket between two commits: a Map from `ticketLabel` to `{ before, after }`,
+ * each `{ sha, path, rel }` (`sha` is the blob) or null. A renumbering in place is one entry with
+ * both. It compares the two trees, so a merge commit between them hides nothing.
+ */
+function netTicketChanges(ctx, from, to) {
+	const prefix = ticketsPrefix(ctx);
+	const fields = runGit(ctx.repoRoot, ['diff-tree', '-r', '-z', '--no-renames', from, to, '--', prefix]).split('\0');
+	const changes = new Map();
+	for (let i = 0; i + 1 < fields.length; i += 2) {
+		const [, , shaBefore, shaAfter, status] = fields[i].split(' ');
+		const path = fields[i + 1];
+		const rel = ticketPath(path, prefix);
+		if (!rel) continue;
+		const label = ticketLabel(rel);
+		const entry = changes.get(label) ?? { before: null, after: null };
+		if (status !== 'A') entry.before = { sha: shaBefore, path, rel };
+		if (status !== 'D') entry.after = { sha: shaAfter, path, rel };
+		changes.set(label, entry);
+	}
+	return changes;
 }
 
 const LANDED_STAGES = ['review', 'complete'];
@@ -296,74 +333,128 @@ function carriedEditSection({ path, commits, diff }) {
 	].join('\n');
 }
 
-/**
- * Where the parent of the commit being replayed holds an unmerged ticket, given its stage 1
- * index entry: the same path, or another number in the same folder when the editing side also renumbered
- * the file, which git pairs as a rename and reports on the new number. Null when that folder has
- * no such ticket.
- */
-function pathInParent({ repoRoot }, { sha, path, rel }) {
-	const folder = path.slice(0, path.lastIndexOf('/') + 1);
-	const tree = tryGit(repoRoot, ['ls-tree', '-z', 'REBASE_HEAD~1', '--', folder]);
-	if (!tree.ok) return null;
-	const entries = tree.output.split('\0').map(line => line.match(/^\d+ blob ([0-9a-f]+)\t(.+)$/)).filter(Boolean);
-	return entries.find(([, blob, at]) => blob === sha && parseSlug(at.slice(folder.length)) === parseSlug(rel))?.[2] ?? null;
+/** The blob at `path` in commit `rev`, or null when that commit has no such file. */
+function blobAt(repoRoot, rev, path) {
+	const out = tryGit(repoRoot, ['rev-parse', '--verify', '--quiet', `${rev}:${path}`]);
+	return out.ok ? out.output.trim() : null;
 }
 
 /**
- * The ticket files in conflict because one side edited them and the other deleted them, almost
- * always by ending a stage: `{ path, rel, commits, diff, deletedBy, successors, home }`. `commits`
- * made the edit, `successors` are the index entries of the tickets that replaced the file, and
- * `home` is the one the edit belongs in, or null when choosing it takes judgment: the ticket was
- * split, finished or dropped, or its new file is in conflict itself.
- *
- * The ticket has to be in the same folder in the commit being replayed's parent (`pathInParent`).
- * When both sides moved the ticket, git can pair one move as a rename and report the same index
- * shape on the *new* path; neither side edited an old copy there, so it is left to the resolve
- * agent like any other conflict. So is a file that was renumbered and not edited: nothing to carry.
+ * The ticket edits a stage ended without seeing, in both directions: one side (the mover) no longer
+ * has the ticket in the folder it had at the merge base, and the other (the editor) still has it
+ * there, with other text. Read from history before the rebase, so it does not matter what git then
+ * makes of each: a conflict, a clean merge into the moved file, or two copies. Each is
+ * - `slug`, and the editor's file as `path`, `rel` and `sha` (its blob);
+ * - `mover`: its `tip` commit, and the index `stage` that holds its side during the rebase;
+ * - `diff`: what the edit changed. Empty when there is nothing to place: only the number changed,
+ *   or the mover's copy already had this very text when it was moved;
+ * - `commits`: the editor's commits, as a ticket cites them;
+ * - `deletedBy`: the mover's commits that moved the ticket on;
+ * - `heirs`: the slugs that carry it on, its own and those of the tickets it was split into;
+ * - `files`: the mover's `{ sha, path, rel }` for each of those;
+ * - `conflicted`: set by `settleEditConflicts`.
  */
-function editedWhileDeleted(ctx, { mergeBase, upstreamSha }) {
+function unseenEdits(ctx, { mergeBase, ourTip, theirTip, ourChanges, theirChanges }) {
 	const { repoRoot } = ctx;
-	const theirRange = `${mergeBase}..${upstreamSha}`;
-	const ourRange = 'REBASE_HEAD~1..REBASE_HEAD';
-	const index = ticketIndex(ctx);
-	return index.filter(entry => entry.stage === 1).flatMap(({ path, rel, sha }) => {
-		// Mid-rebase, stage 2 is the upstream's side and stage 3 the commit being replayed.
-		const theirs = index.find(e => e.path === path && e.stage === 2);
-		const ours = index.find(e => e.path === path && e.stage === 3);
-		if (Boolean(theirs) === Boolean(ours)) return [];
-		const before = pathInParent(ctx, { sha, path, rel });
-		const diff = changedLines(repoRoot, sha, (theirs ?? ours).sha);
-		if (!before || !diff) return [];
+	const prefix = ticketsPrefix(ctx);
+	const slugsWith = (net, when) => new Set([...net.values()].flatMap(entry => (entry[when] ? [parseSlug(entry[when].rel)] : [])));
+	const side = (tip, stage, changes, cite) => {
+		const net = netTicketChanges(ctx, mergeBase, tip);
+		return { tip, stage, changes, cite, net, had: slugsWith(net, 'before'), wrote: slugsWith(net, 'after') };
+	};
+	// A commit of ours is cited by its subject alone: the rebase is about to give it another hash.
+	const ours = side(ourTip, 3, ourChanges, (hash, subject) => subject);
+	const theirs = side(theirTip, 2, theirChanges, (hash, subject) => `\`${hash}\` ${subject}`);
 
-		// Our own commit is named by its subject alone: the rebase is about to give it another hash.
-		const commits = theirs ? commitLines(repoRoot, theirRange, '`%h` %s', before, path) : commitLines(repoRoot, ourRange, '%s', before, path);
-		const { closure, commits: deletedBy } = splitOf(ticketChanges(ctx, theirs ? ourRange : theirRange), ticketPath(before, ticketsPrefix(ctx)));
+	return [[ours, theirs], [theirs, ours]].flatMap(([mover, editor]) => [...mover.net].flatMap(([label, { before, after }]) => {
+		const edited = editor.net.get(label);
+		if (!before || after || !edited?.before || !edited.after) return [];
+		const { path, rel, sha } = edited.after;
 		const slug = parseSlug(rel);
-		const successors = index.filter(e => e.path !== path && e.stage !== 1 && (parseSlug(e.rel) === slug || closure.has(parseSlug(e.rel))));
-		const sameSlug = successors.filter(e => e.stage === 0 && parseSlug(e.rel) === slug);
-		const home = sameSlug.length === 1 && !sameSlug[0].rel.startsWith('complete/') ? sameSlug[0] : null;
-		return [{ path, rel, commits, diff, deletedBy, successors, home }];
+
+		const touching = ({ changes }, status) => changes.filter(c => ticketLabel(c.path) === label && (!status || c.status === status));
+		const seen = mover.changes.some(commit => touching(commit, 'D').some(c => blobAt(repoRoot, `${splitSummary(commit.summary)[0]}~1`, `${prefix}/${c.path}`) === sha));
+
+		// One commit often moves several tickets, so its other files are successors only when neither
+		// side had or wrote a ticket of that name.
+		const { closure, commits: deletedBy } = splitOf(mover.changes, before.rel);
+		const heirs = new Set([slug, ...[...closure].filter(s => !mover.had.has(s) && !editor.wrote.has(s))]);
+
+		return [{
+			slug, path, rel, sha,
+			mover: { tip: mover.tip, stage: mover.stage },
+			diff: seen ? '' : changedLines(repoRoot, edited.before.sha, sha),
+			commits: editor.changes.filter(commit => touching(commit).length > 0).map(({ summary }) => editor.cite(...splitSummary(summary))),
+			deletedBy,
+			heirs,
+			files: [...mover.net.values()].flatMap(entry => (entry.after && heirs.has(parseSlug(entry.after.rel)) ? [entry.after] : [])),
+			conflicted: false,
+		}];
+	}));
+}
+
+/**
+ * In a conflict round, let the mover's side win every unmerged file of a ticket that has an unseen
+ * edit. The edit is not lost by that: `gateUnseenEdits` places it once the rebase is through. What
+ * stays in conflict is for the resolve agent.
+ */
+function settleEditConflicts(ctx, edits) {
+	if (edits.length === 0) return;
+	const { repoRoot } = ctx;
+	const unmerged = ticketIndex(ctx).filter(entry => entry.stage > 0);
+	for (const path of new Set(unmerged.map(entry => entry.path))) {
+		const concerned = edits.filter(edit => edit.heirs.has(parseSlug(path)));
+		if (concerned.length === 0) continue;
+		for (const edit of concerned) edit.conflicted = true;
+		const { stage } = concerned[0].mover;
+		if (unmerged.some(entry => entry.path === path && entry.stage === stage)) {
+			runGit(repoRoot, ['checkout', '-q', stage === 3 ? '--theirs' : '--ours', '--', path]);
+			runGit(repoRoot, ['add', '--', path]);
+		} else {
+			runGit(repoRoot, ['rm', '-q', '-f', '--', path]);
+		}
+	}
+}
+
+/**
+ * Put each unseen edit where somebody will read it, as far as that takes no judgment, and return
+ * the edits that do need some. An edit git merged into a ticket still being worked stays there.
+ * For any other, the ticket's new files go back to exactly what their stage wrote, and the edit is
+ * appended to the ticket's new file unless the ticket was finished, split or dropped.
+ */
+function placeUnseenEdits(ctx, edits) {
+	const { repoRoot } = ctx;
+	const board = ticketIndex(ctx);
+	const onBoard = new Map(board.map(({ path, sha }) => [path, sha]));
+	// Sorted before any file changes: tickets moved in one commit can share a successor.
+	const sorted = edits.map(edit => {
+		const strays = board.filter(({ path, rel }) => edit.heirs.has(parseSlug(rel)) && !blobAt(repoRoot, edit.mover.tip, path));
+		const changed = edit.files.filter(({ path, sha }) => onBoard.get(path) !== sha);
+		const merged = !edit.conflicted && strays.length === 0 && changed.length > 0 && !changed.some(f => isFinished(f.rel));
+		return { edit, strays, changed, merged };
+	});
+	const mergedInto = new Set(sorted.filter(s => s.merged).flatMap(s => s.changed.map(f => f.path)));
+	const toPlace = sorted.filter(s => !s.merged);
+	for (const { edit, strays, changed } of toPlace) {
+		for (const { path } of strays) runGit(repoRoot, ['rm', '-q', '-f', '--ignore-unmatch', '--', path]);
+		// In a working stage too: after a conflict git can leave its own merge there, markers included.
+		for (const { path } of changed) if (!mergedInto.has(path)) runGit(repoRoot, ['checkout', '-q', edit.mover.tip, '--', path]);
+	}
+	return toPlace.map(s => s.edit).filter(edit => {
+		if (!edit.diff) return false;
+		const own = edit.files.filter(f => parseSlug(f.rel) === edit.slug);
+		if (own.length !== 1 || isFinished(own[0].rel)) return true;
+		carryEdit(ctx, edit, own[0]);
+		return false;
 	});
 }
 
-/** `<stage>/<slug>`, or `backlog/<folder>/<slug>`: a ticket path as the run output names it. */
-const ticketLabel = rel => `${rel.slice(0, rel.lastIndexOf('/'))}/${parseSlug(rel)}`;
-
-/**
- * Append each of `edits` that has a `home` to that file and settle its conflict in the move's
- * favor, so the move wins and the edit is kept. Returns the edits left for the resolve agent.
- */
-function carryTicketEdits({ repoRoot }, edits) {
-	for (const edit of edits.filter(e => e.home)) {
-		const file = join(repoRoot, edit.home.path);
-		writeFileSync(file, `${readFileSync(file, 'utf-8').trimEnd()}\n\n${carriedEditSection(edit)}\n`);
-		runGit(repoRoot, ['add', '--', edit.home.path]);
-		runGit(repoRoot, ['rm', '-q', '-f', '--', edit.path]);
-		const source = edit.commits.length > 0 ? ` (${edit.commits.join('; ')})` : '';
-		console.log(`[runner] sync: carried an edit of ${ticketLabel(edit.rel)}${source} into ${ticketLabel(edit.home.rel)}`);
-	}
-	return edits.filter(e => !e.home);
+function carryEdit({ repoRoot }, edit, home) {
+	const file = join(repoRoot, home.path);
+	writeFileSync(file, `${readFileSync(file, 'utf-8').trimEnd()}\n\n${carriedEditSection(edit)}\n`);
+	runGit(repoRoot, ['add', '--', home.path]);
+	const source = edit.commits.length > 0 ? ` (${edit.commits.join('; ')})` : '';
+	console.log(`[runner] sync: carried an edit of ${ticketLabel(edit.rel)}${source} into ${ticketLabel(home.rel)}`);
 }
 
 /** The ticket line and the our/their commit lists every resolve prompt opens with. */
@@ -406,46 +497,15 @@ function commitTicketsResolve(ctx, subject, ticket) {
 	return tryGit(ctx.repoRoot, ['commit', '-m', `${subject}${ticket ? ` found after ${ticket.stage}/${ticket.slug}` : ''}`]);
 }
 
-/** Rule 7 of the resolve prompt, for the edits `strandedEditLines` lists. */
-const STRANDED_EDIT_RULE = [
-	'7. Keep every edit under a "Ticket edit with no single place to go" heading above. Its old file is one of the conflicts, and removing that file alone loses the edit. What to do depends on where the ticket went:',
-	'   - **Split, or its new file is in conflict too:** append the section shown to the successor it fits best, and `git rm` the old file.',
-	'   - **Finished (its ticket is in `complete/`):** if the edit asks for work or a check that the code does not already meet, file a new ticket for it, in the stage this project\'s ticket rules give for new work and with the finished ticket\'s anchor fields, naming the old path in its body. Otherwise append the section shown to the finished ticket. Then `git rm` the old file.',
-	'   - **Deleted with no successor:** keep the edited file where it is, unless the deleting commit says why the ticket was dropped. Then file what is still wanted as for a finished ticket, and `git rm` the old file. If nothing is still wanted, keep the file all the same: dropping an edit is a person\'s decision.',
-	'   `git add` every ticket file you add or change for this. The runner treats this sync attempt as failed unless, for each edit, the old file is still there or a ticket file you added or changed gives its full old path.',
-];
-
-/** The resolve prompt's account of one edit `carryTicketEdits` found no single place for. */
-function strandedEditLines(edit) {
-	return [
-		`## Ticket edit with no single place to go: \`${edit.path}\``,
-		'',
-		'One side edited this file. The other deleted it; these are its commits that did so, or that later changed what they wrote in its place:',
-		'',
-		formatCommits(edit.deletedBy),
-		'',
-		'The ticket files those commits wrote, where they are now:',
-		'',
-		...(edit.successors.length > 0 ? [...new Set(edit.successors.map(e => `- \`${e.path}\``))] : ['  (none on the board)']),
-		'',
-		'The edit, as a section ready to append to a ticket:',
-		'',
-		fenced(carriedEditSection(edit), 'markdown'),
-		'',
-	];
-}
-
 /**
  * The prompt for one bounded resolve turn. Gives the agent everything it has to reconcile by
  * hand — it cannot `git log` its way to "our" commits mid-rebase, since HEAD is a synthetic
  * mid-replay state — and is explicit that git-state transitions (`rebase --continue/--abort`,
  * `commit`, `push`) stay the runner's job: trusting the agent for those would make an unverifiable
  * "done" claim the only signal the runner has, which is exactly what it must not do (see
- * `runResolveAgent`'s own git-state check after the agent exits). `edits` are the ticket edits the
- * runner could not carry itself; rules 3 and 5 would forbid keeping them, so rule 7 excepts them.
+ * `runResolveAgent`'s own git-state check after the agent exits).
  */
-function buildResolvePrompt({ ticket, upstream, conflicts, edits, ourCommits, theirCommits, round }) {
-	const exceptEdits = edits.length > 0 ? ', except as rule 7 says' : '';
+function buildResolvePrompt({ ticket, upstream, conflicts, ourCommits, theirCommits, round }) {
 	return [
 		`# Sync conflict resolution (round ${round})`,
 		'',
@@ -456,16 +516,14 @@ function buildResolvePrompt({ ticket, upstream, conflicts, edits, ourCommits, th
 		'',
 		...conflicts.map(f => `- \`${f}\``),
 		'',
-		...edits.flatMap(strandedEditLines),
 		'## Your job',
 		'',
 		'1. Resolve every conflict marker in the files above so the result reflects the real, intended content of BOTH sides. Never resolve by deleting one side wholesale or keeping only "ours"/"theirs" without reading what each side actually changed — a prior incident: a rebase resolved this way silently brought back a section the other side had deliberately deleted.',
 		'2. If a conflict is purely a ticket file that moved between `tickets/` stage folders on both sides, resolve it to whichever location reflects real, confirmed progress — do not resurrect a stage the ticket has already moved past, and do not drop real content from either side.',
-		`3. Once resolved, \`git add\` every file listed above — nothing else. Do not stage or touch files that are not in that list${exceptEdits}.`,
+		'3. Once resolved, `git add` every file listed above — nothing else. Do not stage or touch files that are not in that list.',
 		'4. Run this repository\'s own build and test commands for the package(s) the resolved files belong to — check its AGENTS.md / docs/development.md for the real commands rather than guessing. Confirm they pass before finishing.',
-		`5. Do NOT run \`git rebase --continue\`, \`git rebase --abort\`, \`git commit\`, or \`git push\` — the runner does that once you are done. Do NOT create, move, or delete any ticket files beyond what resolving the conflict above requires${exceptEdits}.`,
+		'5. Do NOT run `git rebase --continue`, `git rebase --abort`, `git commit`, or `git push` — the runner does that once you are done. Do NOT create, move, or delete any ticket files beyond what resolving the conflict above requires.',
 		'6. If you cannot safely resolve a conflict — content you cannot reconcile, or a test you cannot get to pass — leave it unresolved and say so plainly in your final message. Exit normally either way: the runner checks the actual git state, not your narration, and aborts the rebase itself if anything is still conflicted.',
-		...(edits.length > 0 ? STRANDED_EDIT_RULE : []),
 		'',
 		'Work only inside this repository\'s working tree. Nothing else is expected of you this turn.',
 	].join('\n');
@@ -476,19 +534,16 @@ function buildResolvePrompt({ ticket, upstream, conflicts, edits, ourCommits, th
  * not what the agent claimed. `agentRunner` is injectable (tests supply a fake; production is
  * `runAgent` from lib/process.mjs).
  */
-async function runResolveAgent(ctx, { ticket, upstream, conflicts, edits, ourCommits, theirCommits, round }, { agentRunner = runAgent } = {}) {
+async function runResolveAgent(ctx, { ticket, upstream, conflicts, ourCommits, theirCommits, round }, { agentRunner = runAgent } = {}) {
 	const { repoRoot, opts } = ctx;
-	const prompt = buildResolvePrompt({ ticket, upstream, conflicts, edits, ourCommits, theirCommits, round });
+	const prompt = buildResolvePrompt({ ticket, upstream, conflicts, ourCommits, theirCommits, round });
 	const logFile = await startResolveLog(ctx, ts => `sync-resolve.${ts}.round${round}.log`, [
 		`Sync conflict resolve — round ${round}`,
 		`Upstream: ${upstream}`,
 		`Conflicted files: ${conflicts.join(', ') || '(none listed)'}`,
 	]);
 
-	const indexBefore = ticketIndex(ctx);
-	const statusBefore = statusRecords(repoRoot);
 	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, { stage: 'sync-resolve', difficulty: 'hard' });
-	stageKeptEdits(ctx, edits, statusBefore);
 	const stillConflicted = conflictedFiles(repoRoot);
 	if (result.exitCode !== 0) {
 		return { ok: false, reason: `resolve agent exited ${result.exitCode}`, logFile };
@@ -496,18 +551,105 @@ async function runResolveAgent(ctx, { ticket, upstream, conflicts, edits, ourCom
 	if (stillConflicted.length > 0) {
 		return { ok: false, reason: `resolve agent exited 0 but left ${stillConflicted.length} file(s) still conflicted: ${stillConflicted.join(', ')}`, logFile };
 	}
+	return { ok: true, logFile };
+}
+
+/** The deciding prompt's account of one edit `placeUnseenEdits` found no place for. */
+function strandedEditLines(edit) {
+	return [
+		`## \`${edit.path}\``,
+		'',
+		'The commits that moved this ticket on, or that later changed what they wrote in its place:',
+		'',
+		formatCommits(edit.deletedBy),
+		'',
+		'The ticket files those commits wrote:',
+		'',
+		...(edit.files.length > 0 ? edit.files.map(f => `- \`${f.path}\``) : ['  (none)']),
+		'',
+		`The whole edited text: \`git show ${edit.sha}\`. The edit, as a section ready to append to a ticket:`,
+		'',
+		fenced(carriedEditSection(edit), 'markdown'),
+		'',
+	];
+}
+
+/**
+ * The prompt for the one bounded turn over ticket edits the runner cannot place itself: the ticket
+ * was finished, split or dropped, so where the edit belongs depends on what it asks for and on what
+ * the code does.
+ */
+function buildEditDecisionPrompt({ ticket, upstream, edits, ourCommits, theirCommits }) {
+	return [
+		'# Sync ticket-edit decision',
+		'',
+		`Rebasing this checkout's unpushed commit(s) onto \`${upstream}\` succeeded. But while each ticket below was edited on one side, the other side moved it on, so whoever wrote its new file had not read the edit. Each new file holds exactly what its stage wrote, and the old file is gone. Decide where each edit goes.`,
+		...commitContextLines({ ticket, upstream, ourCommits, theirCommits }),
+		'',
+		'Commit hashes in this prompt are from before the rebase and still resolve with `git show <sha>`.',
+		'',
+		...edits.flatMap(strandedEditLines),
+		'## Your job',
+		'',
+		'For each edit, by what became of its ticket:',
+		'',
+		'1. **Finished (the file of its own name is in `complete/`):** read the edit against the code. If it asks for work or a check that the code does not already meet, or you cannot tell, file a new ticket for it, in the stage this project\'s ticket rules give for new work and with the finished ticket\'s anchor fields, naming the old path in its body. Otherwise append the section shown to the finished ticket. Never work the edit into the finished ticket\'s own text, where it would read as done. If the edit changes a header line that still means something on a finished ticket, such as a mark for whoever checks it next, change that line there too.',
+		'2. **Split (every file has another name):** append the section shown to the successor it fits best. If all of them are finished, follow rule 1.',
+		'3. **Nothing in its place:** put the edited file back at its old path, unless the commit that deleted it says why the ticket was dropped. Then file what is still wanted as in rule 1. If nothing is, put the file back all the same: dropping an edit is a person\'s decision.',
+		'4. Change ticket files only, and only for these edits. The runner reads the board and not your message: this sync attempt fails unless each edit\'s full old path is back on the board or is named in a ticket file you added or changed.',
+		'5. Do NOT run `git commit`, `git rebase`, `git reset` or `git push` — the runner commits the result once you are done.',
+		'',
+		'Work only inside this repository\'s working tree. Nothing else is expected of you this turn.',
+	].join('\n');
+}
+
+/** Run the one bounded turn over the edits that need judgment, then check on the board that it lost none (`droppedEdits`). */
+async function runEditDecisionAgent(ctx, { ticket, upstream, edits, ourCommits, theirCommits }, { agentRunner = runAgent } = {}) {
+	const { repoRoot, opts } = ctx;
+	const prompt = buildEditDecisionPrompt({ ticket, upstream, edits, ourCommits, theirCommits });
+	const paths = edits.map(edit => edit.path).join(', ');
+	const logFile = await startResolveLog(ctx, ts => `sync-edits.${ts}.log`, [
+		'Sync ticket-edit decision',
+		`Upstream: ${upstream}`,
+		`Edited tickets: ${paths}`,
+	]);
+
+	const indexBefore = ticketIndex(ctx);
+	const statusBefore = statusRecords(repoRoot);
+	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, { stage: 'sync-resolve', difficulty: 'hard' });
+	stageKeptEdits(ctx, edits, statusBefore);
+	if (result.exitCode !== 0) {
+		return { ok: false, reason: `the agent deciding about the edit of ${paths} exited ${result.exitCode}`, logFile };
+	}
 	const dropped = droppedEdits(ctx, edits, indexBefore);
 	if (dropped.length > 0) {
-		return { ok: false, reason: `resolve agent exited 0 but dropped the edit of ${dropped.join(', ')}: the old file is gone and no ticket file it added or changed names that path`, logFile };
+		return { ok: false, reason: `the deciding agent exited 0 but dropped the edit of ${dropped.join(', ')}: the old file is not back and no ticket file it added or changed names that path`, logFile };
 	}
 	return { ok: true, logFile };
 }
 
 /**
- * Stage each ticket file a resolve turn wrote for one of `edits` (it names the old path) and left
- * unstaged. `droppedEdits` reads the index, which is what the replayed commit takes, and
- * `rebase --abort` removes only files the index holds: a new ticket left untracked would be swept
- * into the next ticket's commit. Any other file that appeared meanwhile may be a person's.
+ * Post-rebase gate for the ticket edits found before the rebase (`unseenEdits`; module doc, step 4),
+ * and the first one: it removes the second copy an edit can leave on the board, which the
+ * duplicate-slug turn would take for a stale one and delete with the edit in it.
+ */
+async function gateUnseenEdits(ctx, { ticket, upstream, edits, ourCommits, theirCommits }, { agentRunner } = {}) {
+	if (edits.length === 0) return { ok: true };
+	const stranded = placeUnseenEdits(ctx, edits);
+	if (stranded.length > 0) {
+		const decided = await runEditDecisionAgent(ctx, { ticket, upstream, edits: stranded, ourCommits, theirCommits }, { agentRunner });
+		if (!decided.ok) return decided;
+	}
+	if (tryGit(ctx.repoRoot, ['diff', '--cached', '--quiet']).ok) return { ok: true };
+	const committed = commitTicketsResolve(ctx, 'sync: keep ticket edits made while a stage ended', ticket);
+	return committed.ok ? { ok: true } : { ok: false, reason: `could not commit the ticket edits kept — ${committed.output.trim()}` };
+}
+
+/**
+ * Stage each ticket file a deciding turn wrote for one of `edits` (it names the old path, or is the
+ * old file put back) and left unstaged. `droppedEdits` reads the index, and the reset after a
+ * failed turn removes only files the index holds: a new ticket left untracked would be swept into
+ * the next ticket's commit. Any other file that appeared meanwhile may be a person's.
  */
 function stageKeptEdits(ctx, edits, statusBefore) {
 	const prefix = ticketsPrefix(ctx);
@@ -515,11 +657,11 @@ function stageKeptEdits(ctx, edits, statusBefore) {
 		const file = join(ctx.repoRoot, path);
 		if (!ticketPath(path, prefix) || !existsSync(file)) continue;
 		const text = readFileSync(file, 'utf-8');
-		if (edits.some(edit => text.includes(edit.path))) runGit(ctx.repoRoot, ['add', '--', path]);
+		if (edits.some(edit => path === edit.path || text.includes(edit.path))) runGit(ctx.repoRoot, ['add', '--', path]);
 	}
 }
 
-/** The old paths in `edits` that a resolve turn lost: no longer in the index, and named by no ticket file whose index entry the turn added or changed. */
+/** The old paths in `edits` that a deciding turn lost: not back in the index, and named by no ticket file whose index entry the turn added or changed. */
 function droppedEdits(ctx, edits, indexBefore) {
 	const key = entry => `${entry.stage} ${entry.sha} ${entry.path}`;
 	const known = new Set(indexBefore.map(key));
@@ -852,8 +994,8 @@ function putSubmodulesBack(repoRoot, moves) {
  * Rebase onto `upstream`, driving the resolve agent through as many conflict rounds as the
  * replay needs (bounded by one more than the number of local commits — a well-formed rebase
  * never needs more rounds than commits being replayed), then the post-rebase gates
- * (`gateDuplicateSlugs`, `gateSplitRaces`, then `gateSyncVerify` once the submodules have
- * followed their pins). Returns `{ ok, ourCommits, theirCommits,
+ * (`gateUnseenEdits`, `gateDuplicateSlugs`, `gateSplitRaces`, then `gateSyncVerify` once the
+ * submodules have followed their pins). Returns `{ ok, ourCommits, theirCommits,
  * conflictedFiles, reason?, blockNow? }`. On any failure the working tree ends up exactly what it
  * was before this call, local commits included — a conflict aborts the in-progress rebase; a gate
  * finding that can't be resolved resets back to the commit recorded before the rebase started,
@@ -868,7 +1010,10 @@ async function rebaseOntoUpstream(ctx, { upstream, ticket }, { agentRunner } = {
 	if (ourCommits.length === 0) return { ok: true, ourCommits, theirCommits }; // nothing of ours to replay
 
 	// Read before the rebase: replaying ours rewrites it, and drops our copy of any commit theirs already holds.
-	const splitRaces = theirCommits.length === 0 ? [] : findSplitRaces(ticketChanges(ctx, `${upstream}..HEAD`), ticketChanges(ctx, `HEAD..${upstream}`));
+	const upstreamMoved = theirCommits.length > 0;
+	const ourChanges = upstreamMoved ? ticketChanges(ctx, `${upstream}..HEAD`) : [];
+	const theirChanges = upstreamMoved ? ticketChanges(ctx, `HEAD..${upstream}`) : [];
+	const splitRaces = findSplitRaces(ourChanges, theirChanges);
 	const decided = splitRaces.map(chooseSplit);
 	const undecidable = splitRaces.filter((_, i) => !decided[i]);
 	if (undecidable.length > 0) {
@@ -879,6 +1024,7 @@ async function rebaseOntoUpstream(ctx, { upstream, ticket }, { agentRunner } = {
 	const upstreamSha = runGit(repoRoot, ['rev-parse', upstream]).trim();
 	const base = tryGit(repoRoot, ['merge-base', preRebaseHead, upstreamSha]);
 	const mergeBase = base.ok ? base.output.trim() : null;
+	const edits = upstreamMoved && mergeBase ? unseenEdits(ctx, { mergeBase, ourTip: preRebaseHead, theirTip: upstreamSha, ourChanges, theirChanges }) : [];
 
 	let rebase = tryGit(repoRoot, ['rebase', upstream]);
 	let round = 0;
@@ -893,10 +1039,10 @@ async function rebaseOntoUpstream(ctx, { upstream, ticket }, { agentRunner } = {
 		let conflicts = conflictedFiles(repoRoot);
 		if (round > maxRounds) return abort(`needed more than ${maxRounds} conflict round(s) for ${ourCommits.length} commit(s) — aborting`, conflicts);
 		try {
-			const edits = carryTicketEdits(ctx, editedWhileDeleted(ctx, { mergeBase, upstreamSha }));
+			settleEditConflicts(ctx, edits);
 			conflicts = conflictedFiles(repoRoot);
 			if (conflicts.length > 0) {
-				const resolved = await runResolveAgent(ctx, { ticket, upstream, conflicts, edits, ourCommits, theirCommits, round }, { agentRunner });
+				const resolved = await runResolveAgent(ctx, { ticket, upstream, conflicts, ourCommits, theirCommits, round }, { agentRunner });
 				if (!resolved.ok) return abort(resolved.reason, conflicts);
 			}
 		} catch (err) {
@@ -910,8 +1056,14 @@ async function rebaseOntoUpstream(ctx, { upstream, ticket }, { agentRunner } = {
 
 	if (!rebase.ok) return abort(`rebase failed: ${rebase.output.trim()}`, []);
 
-	for (const gate of [gateDuplicateSlugs, gateSplitRaces]) {
-		const passed = await gate(ctx, { ticket, upstream, decided, ourCommits, theirCommits }, { agentRunner });
+	for (const gate of [gateUnseenEdits, gateDuplicateSlugs, gateSplitRaces]) {
+		let passed;
+		try {
+			passed = await gate(ctx, { ticket, upstream, edits, decided, ourCommits, theirCommits }, { agentRunner });
+		} catch (err) {
+			// A git call or an agent start that throws here must not leave the branch rebased and unchecked.
+			passed = { ok: false, reason: `a check of the rebased board failed: ${err.message.trim()}` };
+		}
 		if (!passed.ok) {
 			tryGit(repoRoot, ['reset', '--hard', preRebaseHead]);
 			return { ok: false, reason: passed.reason, ourCommits, theirCommits, conflictedFiles: [] };
