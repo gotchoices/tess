@@ -490,11 +490,18 @@ async function startResolveLog(ctx, name, headerLines) {
 /**
  * Commit a post-rebase resolve, staging only the tickets folder: the rebase may have moved a
  * submodule gitlink whose checkout has not followed yet, and `-A` over the whole tree would record
- * that stale checkout as the pin.
+ * that stale checkout as the pin. `leave` lists the untracked files to keep out of it
+ * (`untrackedTicketFiles`): a ticket a person is still writing here, once committed, would be
+ * deleted by the reset when a later gate fails.
  */
-function commitTicketsResolve(ctx, subject, ticket) {
-	tryGit(ctx.repoRoot, ['add', '-A', '--', ticketsPrefix(ctx)]);
+function commitTicketsResolve(ctx, subject, ticket, leave) {
+	tryGit(ctx.repoRoot, ['add', '-A', '--', ticketsPrefix(ctx), ...leave.map(path => `:(exclude,literal)${path}`)]);
 	return tryGit(ctx.repoRoot, ['commit', '-m', `${subject}${ticket ? ` found after ${ticket.stage}/${ticket.slug}` : ''}`]);
+}
+
+function untrackedTicketFiles(ctx) {
+	const prefix = ticketsPrefix(ctx);
+	return newRecords(new Set(), statusRecords(ctx.repoRoot)).filter(({ code, path }) => code === '??' && path.startsWith(`${prefix}/`)).map(({ path }) => path);
 }
 
 /**
@@ -596,7 +603,7 @@ function buildEditDecisionPrompt({ ticket, upstream, edits, ourCommits, theirCom
 		'1. **Finished (the file of its own name is in `complete/`):** read the edit against the code. If it asks for work or a check that the code does not already meet, or you cannot tell, file a new ticket for it, in the stage this project\'s ticket rules give for new work and with the finished ticket\'s anchor fields, naming the old path in its body. Otherwise append the section shown to the finished ticket. Never work the edit into the finished ticket\'s own text, where it would read as done. If the edit changes a header line that still means something on a finished ticket, such as a mark for whoever checks it next, change that line there too.',
 		'2. **Split (every file has another name):** append the section shown to the successor it fits best. If all of them are finished, follow rule 1.',
 		'3. **Nothing in its place:** put the edited file back at its old path, unless the commit that deleted it says why the ticket was dropped. Then file what is still wanted as in rule 1. If nothing is, put the file back all the same: dropping an edit is a person\'s decision.',
-		'4. Change ticket files only, and only for these edits. The runner reads the board and not your message: this sync attempt fails unless each edit\'s full old path is back on the board or is named in a ticket file you added or changed.',
+		'4. Change ticket files only, and only for these edits. The runner reads the board and not your message: this sync attempt fails unless each edit\'s full old path is named in a ticket file you added or changed, or, for a ticket with no file of its own name above, is back on the board.',
 		'5. Do NOT run `git commit`, `git rebase`, `git reset` or `git push` — the runner commits the result once you are done.',
 		'',
 		'Work only inside this repository\'s working tree. Nothing else is expected of you this turn.',
@@ -623,7 +630,7 @@ async function runEditDecisionAgent(ctx, { ticket, upstream, edits, ourCommits, 
 	}
 	const dropped = droppedEdits(ctx, edits, indexBefore);
 	if (dropped.length > 0) {
-		return { ok: false, reason: `the deciding agent exited 0 but dropped the edit of ${dropped.join(', ')}: the old file is not back and no ticket file it added or changed names that path`, logFile };
+		return { ok: false, reason: `the deciding agent exited 0 but dropped the edit of ${dropped.join(', ')}: no ticket file it added or changed names that path, and the old file is not back as the ticket's only copy`, logFile };
 	}
 	return { ok: true, logFile };
 }
@@ -641,7 +648,7 @@ async function gateUnseenEdits(ctx, { ticket, upstream, edits, ourCommits, their
 		if (!decided.ok) return decided;
 	}
 	if (tryGit(ctx.repoRoot, ['diff', '--cached', '--quiet']).ok) return { ok: true };
-	const committed = commitTicketsResolve(ctx, 'sync: keep ticket edits made while a stage ended', ticket);
+	const committed = commitTicketsResolve(ctx, 'sync: keep ticket edits made while a stage ended', ticket, untrackedTicketFiles(ctx));
 	return committed.ok ? { ok: true } : { ok: false, reason: `could not commit the ticket edits kept — ${committed.output.trim()}` };
 }
 
@@ -661,13 +668,20 @@ function stageKeptEdits(ctx, edits, statusBefore) {
 	}
 }
 
-/** The old paths in `edits` that a deciding turn lost: not back in the index, and named by no ticket file whose index entry the turn added or changed. */
+/**
+ * The old paths in `edits` that a deciding turn lost: named by no other ticket file whose index
+ * entry the turn added or changed, and not back in the index as the ticket's only copy. Beside a
+ * finished ticket the old file does not count: the duplicate-slug turn, which runs next, would take
+ * it for the stale copy and delete the edit with it.
+ */
 function droppedEdits(ctx, edits, indexBefore) {
 	const key = entry => `${entry.stage} ${entry.sha} ${entry.path}`;
 	const known = new Set(indexBefore.map(key));
 	const after = ticketIndex(ctx);
-	const written = after.filter(entry => !known.has(key(entry))).map(entry => runGit(ctx.repoRoot, ['cat-file', 'blob', entry.sha]));
-	return edits.map(edit => edit.path).filter(path => !after.some(entry => entry.path === path) && !written.some(text => text.includes(path)));
+	const written = after.filter(entry => !known.has(key(entry))).map(entry => ({ path: entry.path, text: runGit(ctx.repoRoot, ['cat-file', 'blob', entry.sha]) }));
+	const isNamed = ({ path }) => written.some(file => file.path !== path && file.text.includes(path));
+	const isBack = ({ path, slug, files }) => !files.some(f => parseSlug(f.rel) === slug) && after.some(entry => entry.path === path);
+	return edits.filter(edit => !isNamed(edit) && !isBack(edit)).map(edit => edit.path);
 }
 
 /**
@@ -716,6 +730,7 @@ async function runDuplicateSlugResolveAgent(ctx, { ticket, upstream, duplicates,
 		`Duplicate slugs: ${duplicates.map(d => d.slug).join(', ') || '(none listed)'}`,
 	]);
 
+	const leave = untrackedTicketFiles(ctx);
 	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, { stage: 'sync-resolve', difficulty: 'hard' });
 	if (result.exitCode !== 0) {
 		return { ok: false, reason: `duplicate-slug resolve agent exited ${result.exitCode}`, logFile };
@@ -724,7 +739,7 @@ async function runDuplicateSlugResolveAgent(ctx, { ticket, upstream, duplicates,
 	if (remaining.length > 0) {
 		return { ok: false, reason: `resolve agent exited 0 but ${remaining.length} duplicate slug(s) remain: ${remaining.map(d => d.slug).join(', ')}`, logFile };
 	}
-	const committed = commitTicketsResolve(ctx, 'sync: resolve duplicate ticket slug(s)', ticket);
+	const committed = commitTicketsResolve(ctx, 'sync: resolve duplicate ticket slug(s)', ticket, leave);
 	if (!committed.ok) {
 		return { ok: false, reason: `could not commit the duplicate-slug resolution — ${committed.output.trim()}`, logFile };
 	}
@@ -829,6 +844,7 @@ async function runSplitRaceResolveAgent(ctx, { ticket, upstream, decided, ourCom
 		`Split tickets: ${parents}`,
 	]);
 
+	const leave = untrackedTicketFiles(ctx);
 	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, { stage: 'sync-resolve', difficulty: 'hard' });
 	if (result.exitCode !== 0) {
 		return { ok: false, reason: `split-race resolve agent exited ${result.exitCode}`, logFile };
@@ -837,7 +853,7 @@ async function runSplitRaceResolveAgent(ctx, { ticket, upstream, decided, ourCom
 	if (problem) {
 		return { ok: false, reason: `split-race resolve agent exited 0 but ${problem}`, logFile };
 	}
-	const committed = commitTicketsResolve(ctx, `sync: discard duplicate split of ${parents}`, ticket);
+	const committed = commitTicketsResolve(ctx, `sync: discard duplicate split of ${parents}`, ticket, leave);
 	if (!committed.ok) {
 		return { ok: false, reason: `could not commit the split-race resolution — ${committed.output.trim()}`, logFile };
 	}

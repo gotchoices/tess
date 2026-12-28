@@ -566,6 +566,50 @@ test('a push that loses its race after a deciding turn does not ask about the ed
 	assert.ok(originLog(origin).includes('other work'));
 });
 
+test('a deciding turn that puts the old file back beside the finished ticket is refused', async (t) => {
+	// Two copies of one slug: the duplicate-slug turn would take the old one for stale and delete it with the edit.
+	const origin = makeBareOrigin(t);
+	const clone = makeEditRace(t, origin, {
+		theirs: editX(`${TICKET_X}Third requirement.\n`),
+		ours: dir => advance(dir, 'implement/x.md', { 'complete/x.md': handoff('review') }, 'ticket(review): x'),
+	});
+	const localHead = headSha(clone);
+	let turns = 0;
+	const resolver = async (_agent, _prompt, cwd) => {
+		turns++;
+		if (turns === 1) writeFile(cwd, 'tickets/implement/x.md', `${TICKET_X}Third requirement.\n`);
+		else rmSync(join(cwd, 'tickets/implement/x.md'));
+		return { exitCode: 0 };
+	};
+
+	const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: resolver });
+
+	assert.equal(result.outcome, 'failed');
+	assert.equal(turns, 1);
+	assert.equal(headSha(clone), localHead);
+	assert.ok(!existsSync(join(clone, 'tickets/implement/x.md')));
+});
+
+test('a ticket somebody is writing in the checkout survives a sync that carries an edit and then fails', async (t) => {
+	const origin = makeBareOrigin(t);
+	const clone = makeEditRace(t, origin, {
+		theirs: dir => {
+			writeFile(dir, 'tickets/fix/y.md', 'description: y\n----\nFrom the upstream.\n');
+			editX(`${TICKET_X}Third requirement.\n`)(dir);
+		},
+		ours: dir => {
+			writeFile(dir, 'tickets/plan/y.md', 'description: y\n----\nFrom this checkout.\n');
+			advance(dir, 'implement/x.md', { 'review/x.md': handoff('implement') }, 'ticket(implement): x');
+		},
+	});
+	writeFile(clone, 'tickets/backlog/draft.md', 'description: a draft\n');
+
+	const result = await syncAfterTicket(makeCtx(clone), { ticket: fakeTicket, agentRunner: givingUpResolver }); // the duplicate `y` fails it
+
+	assert.equal(result.outcome, 'failed');
+	assert.equal(readTicket(clone, 'backlog/draft.md'), 'description: a draft\n');
+});
+
 test('an edit that renumbered a live ticket and rewrote most of it is carried with no turn', async (t) => {
 	const origin = makeBareOrigin(t);
 	const clone = makeEditRace(t, origin, {
