@@ -34,6 +34,19 @@ export async function checkStop(ticketsDir) {
 	return false;
 }
 
+/**
+ * The `stopRequested` the runner gives `runAgent` (lib/process.mjs), so a stop file ends a wait for
+ * a usage limit to reset.  Reading the file consumes it, so `ctx.stoppedAtLimit` keeps the request
+ * for whatever comes next in the run: no later ticket or triage pass may start an agent, which
+ * would only wait out the same limit.
+ */
+export function stopAtLimit(ctx) {
+	return async () => {
+		if (await checkStop(ctx.ticketsDir)) ctx.stoppedAtLimit = true;
+		return !!ctx.stoppedAtLimit;
+	};
+}
+
 function inProgressPath(ticketsDir) {
 	return join(ticketsDir, IN_PROGRESS_FILE);
 }

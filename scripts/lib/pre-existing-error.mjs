@@ -35,6 +35,7 @@ import { join } from 'node:path';
 import { execSync } from 'node:child_process';
 import { runAgent } from './process.mjs';
 import { commitAll } from './git.mjs';
+import { stopAtLimit } from './state.mjs';
 import { indexAllTickets } from './tickets.mjs';
 import { anchorFieldsOf, anchorsRequiredBy, readProjectRules } from './project-rules.mjs';
 
@@ -387,6 +388,7 @@ export function buildTriagePrompt(report, anchorFields) {
  */
 export async function handlePreExistingError(ctx) {
 	const { ticketsDir, repoRoot, logsDir, opts } = ctx;
+	if (ctx.stoppedAtLimit) return false;  // the git-ignored report waits for the next run
 	const report = await readReport(ticketsDir);
 	if (!report) return false;
 
@@ -421,6 +423,7 @@ export async function handlePreExistingError(ctx) {
 		const result = await runAgent(opts.agent, prompt, repoRoot, logFile, {
 			stage: 'triage',
 			tokenBudget: opts.tokenBudget,
+			stopRequested: stopAtLimit(ctx),
 		});
 		if (result.exitCode !== 0) {
 			const suffix = result.timedOut ? ' (idle timeout)' : '';
@@ -430,8 +433,9 @@ export async function handlePreExistingError(ctx) {
 		console.warn(`     Triage agent failed to spawn: ${err.message}`);
 	}
 
-	// Always remove the report so the loop terminates even if the agent left it.
-	await unlink(reportPath(ticketsDir)).catch(() => {});
+	// Remove the report so the loop terminates even if the agent left it, unless a stop cut the triage
+	// short: the run is ending, and the next one has to triage it again.
+	if (!ctx.stoppedAtLimit) await unlink(reportPath(ticketsDir)).catch(() => {});
 
 	// Through commitAll like every other unscoped sweep the runner makes, so the triage agent's
 	// output is covered by the same mass-deletion guard and the same working-tree probe.

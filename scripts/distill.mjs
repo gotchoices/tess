@@ -38,7 +38,7 @@ import { writeFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { commitPaths, dueForDistill, readInbox, takeDistillStop, today } from './lib/inbox.mjs';
+import { commitPaths, distillStopRequested, dueForDistill, readInbox, takeDistillStop, today } from './lib/inbox.mjs';
 import { stripSlugDecoration } from './lib/tickets.mjs';
 import { ensureLogsDir, logPath } from './lib/logging.mjs';
 import { runAgent } from './lib/process.mjs';
@@ -262,6 +262,7 @@ async function main() {
 			stage: 'distill',
 			tokenBudget: opts.tokenBudget,
 			difficulty: difficulty ?? opts.difficulty,
+			stopRequested: () => distillStopRequested(ticketsDir),
 		});
 
 		const failed = result.exitCode !== 0;

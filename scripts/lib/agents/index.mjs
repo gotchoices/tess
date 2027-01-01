@@ -7,7 +7,11 @@
  *   { shellCmd, formatStream? }     — passed as a single shell string (Windows
  *                                     shims, paths with spaces)
  * `formatStream` is an optional function that converts one line of agent stdout
- * into `{ text, done?, exitCode? }` for the runner's tee + result detection.
+ * into `{ text, done?, exitCode?, usageLimit? }` for the runner's tee + result
+ * detection.  `usageLimit: { resetsAt }` says the account's allowance is spent
+ * and when it resets (epoch milliseconds, or null when unknown); the runner then
+ * waits and starts the agent again.  An adapter that never returns it has a
+ * limit reported as an ordinary agent error.
  */
 
 import { claude } from './claude.mjs';

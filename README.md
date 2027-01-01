@@ -674,7 +674,7 @@ Create a `tickets/.stop` file to gracefully halt the runner between tickets:
 touch tickets/.stop
 ```
 
-The runner checks for this file before each ticket. When found, it finishes any in-progress commit, removes the stop file, and exits. The `.stop` file is git-ignored.
+The runner checks for this file before each ticket. When found, it finishes any in-progress commit, removes the stop file, and exits. It also checks while waiting for a [usage limit](#usage-limits) to reset. The `.stop` file is git-ignored.
 
 ## Incomplete Run Recovery
 
@@ -691,6 +691,12 @@ The resume note is committed to the ticket file itself, so it carries across run
 The Claude adapter's log carries one more thing worth knowing when reading it by hand: every `[session ...]`, `[ASSISTANT]`, `[TOOL:...]`, tool-result `✓` and `[RESULT ...]` block it writes opens with an ISO timestamp (`[2026-11-17T20:30:00.123Z] [TOOL:Read]\n...`). The stage log otherwise carries only its own `Started:` header and the CLI's own final `[RESULT ... | Ns]` total, from which no individual call's duration is computable — diffing two consecutive block timestamps gives that. The thinking heartbeat (a run of bare `.` characters) is exempt: it has no block structure of its own to timestamp.
 
 If the incomplete ticket is no longer present (e.g., it was manually moved), the runner simply clears the stale state and proceeds normally.
+
+### Usage limits
+
+When an agent stops because its account has spent a usage limit (`You've hit your session limit · resets 3:40pm (America/Denver)`), the runner waits until a minute after the reset, then starts a new agent on the same work, pointed at the log of the one that was cut off and at its edits, which stay in the working tree. The ticket is not counted as an error, and no other ticket starts meanwhile, since it would hit the same limit. If the agent gives no reset time, the runner tries again every 30 minutes. The wait has no upper bound: a weekly limit can hold a run for days. The runner's triage and sync agents, the gardener and the distill pass wait the same way.
+
+To end the wait, `touch tickets/.stop`: the run ends within seconds, and the next one resumes the ticket with a resume note. Killing the runner is just as safe. Only the `claude` adapter recognizes a limit so far; with the others it is still an ordinary agent error. An adapter adds it by returning `usageLimit` from its `formatStream` (`scripts/lib/agents/index.mjs`).
 
 ### Idle-timeout retries
 

@@ -13,7 +13,8 @@
  *   - 'agent-error'  : agent exited non-zero (non-timeout); the strategy
  *                      decides whether to abort the run.  `exitCode` is set.
  *   - 'skipped'      : ticket file was already moved before we ran it
- *   - 'stopped'      : halt requested — a .stop file was detected, the runner refused to
+ *   - 'stopped'      : halt requested — a .stop file was detected (between tickets, or while
+ *                      waiting for a usage limit to reset), the runner refused to
  *                      continue with a working tree it could not salvage, or (unlike those
  *                      two) work WAS performed and committed but syncing it to the shared
  *                      remote spent its whole failure budget (lib/sync.mjs); `ctx.syncBlocked`
@@ -41,7 +42,7 @@ import { deferralReason, firstUnsatisfied, formatSeq, indexAllTickets, nextStage
 import { readBoardContext, ticketProblems } from './board-check.mjs';
 import { runAgent, MAX_TIMEOUT_RETRIES } from './process.mjs';
 import { commitAll, commitTicket, reconcileWorkingTree } from './git.mjs';
-import { writeInProgress, clearInProgress, addResumeNote, checkStop } from './state.mjs';
+import { writeInProgress, clearInProgress, addResumeNote, checkStop, stopAtLimit } from './state.mjs';
 import { logPath } from './logging.mjs';
 import { buildPrompt } from './prompt.mjs';
 import { maybeRefreshIndex } from './refresh-index.mjs';
@@ -72,7 +73,7 @@ async function persistResumeNote(ticket, ctx, { startedAt, logFile, commitVerb }
 export async function runOneStage(ticket, ctx, { label }) {
 	const { ticketsDir, repoRoot, tessRoot, tessVersion, logsDir, opts } = ctx;
 
-	if (await checkStop(ticketsDir)) {
+	if (ctx.stoppedAtLimit || await checkStop(ticketsDir)) {
 		console.log('\n⏹  Stop file detected — halting before next ticket.');
 		return { kind: 'stopped' };
 	}
@@ -250,7 +251,12 @@ export async function runOneStage(ticket, ctx, { label }) {
 				stage: ticket.stage,
 				tokenBudget: opts.tokenBudget,
 				difficulty: ticket.difficulty,
+				stopRequested: stopAtLimit(ctx),
 			});
+
+			// `.in-progress` stays: the next run reads it to credit the partial edits to this ticket
+			// and to add its resume note.
+			if (lastResult.stoppedAtLimit) return { kind: 'stopped' };
 
 			if (lastResult.exitCode === 0) {
 				success = true;

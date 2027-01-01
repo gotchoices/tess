@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { basename, dirname, join } from 'node:path';
 import { hostname } from 'node:os';
 import { resolveModelEffort } from '../model-selection.mjs';
+import { parseResetTime } from '../usage-limit.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HOOK_SCRIPT = join(__dirname, '..', 'budget-hook.mjs');
@@ -93,7 +94,7 @@ function formatToolInput(name, input) {
  * bare progress event is exempt — it builds one continuous line of dots with
  * no block structure of its own to timestamp.
  */
-function formatStream(line) {
+function formatLine(line) {
 	const ts = () => `[${new Date().toISOString()}] `;
 	try {
 		const obj = JSON.parse(line);
@@ -160,6 +161,33 @@ function formatStream(line) {
 	return { text };
 }
 
+/** `You've hit your session limit · resets 3:40pm (America/Denver)`; the limit named varies (`weekly`, a model's name). */
+const LIMIT_TEXT_RE = /\byou.ve (?:hit|reached) your\b.{0,40}\blimit\b|\busage limit reached\b/i;
+
+/**
+ * The `formatStream` of one agent run: `formatLine`, which also marks a final result that ended
+ * on a usage limit: `usageLimit: { resetsAt }`, epoch milliseconds or null when
+ * the CLI did not say.  The CLI reports limits in `rate_limit_event` records,
+ * which carry the reset as a number, so the last one is kept for the result to
+ * be read against; the message text covers a CLI that sends none.  Only an
+ * errored result counts: an agent may quote the message in work that succeeded.
+ */
+function createFormatStream() {
+	let rateLimit = null;
+	return line => {
+		const formatted = formatLine(line);
+		let obj;
+		try { obj = JSON.parse(line); } catch { return formatted; }
+		if (obj?.type === 'rate_limit_event') rateLimit = obj.rate_limit_info ?? null;
+		if (obj?.type !== 'result' || !obj.is_error) return formatted;
+		const rejected = rateLimit?.status === 'rejected';
+		const message = String(obj.result ?? '');
+		if (!rejected && !LIMIT_TEXT_RE.test(message)) return formatted;
+		const resetsAt = rejected && Number.isFinite(rateLimit.resetsAt) ? rateLimit.resetsAt * 1000 : parseResetTime(message);
+		return { ...formatted, usageLimit: { resetsAt } };
+	};
+}
+
 /** Settings JSON registering the PreToolUse hook that injects BUDGET_WARNING. */
 function buildBudgetSettings() {
 	return JSON.stringify({
@@ -190,6 +218,7 @@ export async function claude(instructionFile, _prompt, { stage, tokenBudget, cwd
 	];
 	if (model) args.push('--model', model);
 	if (effort) args.push('--effort', effort);
+	const formatStream = createFormatStream();
 	const cleanupFiles = [];
 	// `--mcp-config <configs...>` is variadic — commander keeps slurping until
 	// the next `--flag`.  Insert it BEFORE another flag (here:

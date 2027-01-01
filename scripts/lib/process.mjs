@@ -13,12 +13,21 @@
  * the adapter) injects that file's contents into the model's next turn.
  * This is a soft signal — the agent decides what to do; the workflow rules
  * tell it to split residual work into continuation tickets.
+ *
+ * Usage limit: when the adapter reports that the account's allowance is spent,
+ * `runAgent` waits for it to reset and starts the agent again on the same work,
+ * so no caller sees the limit as a failure.  Every agent on the account would
+ * hit the same limit, so going on to other work would only fail that too.
+ * NOTE: a limit on one model is waited out the same way, though a ticket whose
+ * difficulty picks another model could run meanwhile.  If those waits prove
+ * long, the live strategy is where to pass such a ticket over.
  */
 
 import { spawn, execSync } from 'node:child_process';
-import { writeFile, unlink } from 'node:fs/promises';
+import { appendFile, writeFile, unlink } from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
 import { agents } from './agents/index.mjs';
+import { resumeTime, waitUntil } from './usage-limit.mjs';
 
 export const IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes with no output → assume hung
 export const MAX_TIMEOUT_RETRIES = 1;          // retry a ticket once on idle timeout before moving on
@@ -53,8 +62,51 @@ function killTree(child) {
 	}
 }
 
-/** Write prompt to a temp instruction file, spawn the agent, tee output to log. Returns { exitCode, timedOut, budgetTriggered }. */
-export async function runAgent(agentName, prompt, cwd, logFile, { stage, tokenBudget, difficulty } = {}) {
+/** Appended to the prompt of an agent started again after a usage limit. Sessions are not persisted, so the new agent knows only what the tree and the log hold. */
+function limitResumeNote(logFile) {
+	return [
+		'',
+		'## Resuming after a usage limit',
+		'',
+		'An earlier agent was working on exactly this when the account\'s usage limit cut it off. The limit has reset and you are taking over.',
+		`Its log is ${logFile}: read the end of it, and \`git status\`, to see what it had done. Its edits are still in the working tree, uncommitted, and may include files this prompt describes as they were before it started.`,
+		'Continue from where it stopped rather than starting over.',
+	].join('\n');
+}
+
+/**
+ * Run an agent on `prompt`, waiting out any usage limit it hits (module doc).
+ * Returns { exitCode, timedOut, budgetTriggered }, plus `stoppedAtLimit: true`
+ * when `stopRequested` ended such a wait: the work is unfinished, and
+ * `exitCode` is the limited run's own non-zero one.  `waitFor` is injectable
+ * for tests.
+ */
+export async function runAgent(agentName, prompt, cwd, logFile, { stopRequested, waitFor = waitUntil, ...options } = {}) {
+	let currentPrompt = prompt;
+	let budgetTriggered = false;
+	for (;;) {
+		const { usageLimit, ...result } = await runAgentOnce(agentName, currentPrompt, cwd, logFile, options);
+		budgetTriggered ||= result.budgetTriggered;
+		if (!usageLimit) return { ...result, budgetTriggered };
+
+		const report = async text => {
+			console.log(`\n${text}`);
+			await appendFile(logFile, `\n[runner] ${text}\n`);
+		};
+		const resumeAt = resumeTime(usageLimit.resetsAt);
+		const why = usageLimit.resetsAt == null ? 'the agent gave no reset time' : `it resets ${new Date(usageLimit.resetsAt).toLocaleString()}`;
+		await report(`Usage limit reached (${why}). Waiting until ${new Date(resumeAt).toLocaleString()}, then resuming.`);
+		if (!await waitFor(resumeAt, { stopRequested })) {
+			await report('Stop requested — ending the wait.');
+			return { ...result, budgetTriggered, stoppedAtLimit: true };
+		}
+		await report('Resuming after the usage limit.');
+		currentPrompt = `${prompt}\n${limitResumeNote(logFile)}`;
+	}
+}
+
+/** Write prompt to a temp instruction file, spawn the agent, tee output to log. Returns { exitCode, timedOut, budgetTriggered, usageLimit }, `usageLimit` as the adapter reported it (agents/index.mjs) or null. */
+async function runAgentOnce(agentName, prompt, cwd, logFile, { stage, tokenBudget, difficulty } = {}) {
 	const adapter = agents[agentName];
 	if (!adapter) {
 		console.error(`Unknown agent: ${agentName}. Available: ${Object.keys(agents).join(', ')}`);
@@ -89,13 +141,14 @@ export async function runAgent(agentName, prompt, cwd, logFile, { stage, tokenBu
 			let resultExitCode = null;
 			let settled = false;
 			let timedOut = false;
+			let usageLimit = null;
 
 			function settle(code) {
 				if (settled) return;
 				settled = true;
 				clearTimeout(idleTimer);
 				logStream.end(`\n[runner] Agent exited with code ${code}\n`);
-				const done = () => resolve({ exitCode: code, timedOut, budgetTriggered });
+				const done = () => resolve({ exitCode: code, timedOut, budgetTriggered, usageLimit });
 				logStream.once('finish', done);
 				logStream.once('error', done);
 			}
@@ -142,6 +195,7 @@ export async function runAgent(agentName, prompt, cwd, logFile, { stage, tokenBu
 				const result = formatStream(line);
 				if (result.text) writeOut(result.text);
 				if (typeof result.usage === 'number') maybeFireBudget(result.usage);
+				if (result.usageLimit) usageLimit = result.usageLimit;
 				if (result.done) {
 					resultExitCode = result.exitCode ?? 0;
 					clearTimeout(idleTimer);

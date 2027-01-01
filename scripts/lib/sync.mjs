@@ -74,6 +74,7 @@ import { runGateCommand } from './gate-command.mjs';
 import { declaredSubmodulePaths, followSubmodulePins } from './git.mjs';
 import { runAgent } from './process.mjs';
 import { readProjectRules, syncVerifyCommandOf } from './project-rules.mjs';
+import { stopAtLimit } from './state.mjs';
 import { KNOWN_STAGES, boardLocation, byName, findDuplicateSlugs, indexAllTickets, parseSlug } from './tickets.mjs';
 
 export const SYNC_BLOCKED_FILE = '.sync-blocked';
@@ -472,6 +473,9 @@ function commitContextLines({ ticket, upstream, ourCommits, theirCommits, ourHea
 	];
 }
 
+/** `runAgent` options for every resolve turn. */
+const resolveTurnOptions = ctx => ({ stage: 'sync-resolve', difficulty: 'hard', stopRequested: stopAtLimit(ctx) });
+
 /** Create a resolve turn's log file under `logsDir`, headed by `headerLines`; `name(ts)` gives its file name. */
 async function startResolveLog(ctx, name, headerLines) {
 	const ts = new Date().toISOString().replace(/[:.]/g, '-');
@@ -550,7 +554,7 @@ async function runResolveAgent(ctx, { ticket, upstream, conflicts, ourCommits, t
 		`Conflicted files: ${conflicts.join(', ') || '(none listed)'}`,
 	]);
 
-	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, { stage: 'sync-resolve', difficulty: 'hard' });
+	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, resolveTurnOptions(ctx));
 	const stillConflicted = conflictedFiles(repoRoot);
 	if (result.exitCode !== 0) {
 		return { ok: false, reason: `resolve agent exited ${result.exitCode}`, logFile };
@@ -623,7 +627,7 @@ async function runEditDecisionAgent(ctx, { ticket, upstream, edits, ourCommits, 
 
 	const indexBefore = ticketIndex(ctx);
 	const statusBefore = statusRecords(repoRoot);
-	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, { stage: 'sync-resolve', difficulty: 'hard' });
+	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, resolveTurnOptions(ctx));
 	stageKeptEdits(ctx, edits, statusBefore);
 	if (result.exitCode !== 0) {
 		return { ok: false, reason: `the agent deciding about the edit of ${paths} exited ${result.exitCode}`, logFile };
@@ -731,7 +735,7 @@ async function runDuplicateSlugResolveAgent(ctx, { ticket, upstream, duplicates,
 	]);
 
 	const leave = untrackedTicketFiles(ctx);
-	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, { stage: 'sync-resolve', difficulty: 'hard' });
+	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, resolveTurnOptions(ctx));
 	if (result.exitCode !== 0) {
 		return { ok: false, reason: `duplicate-slug resolve agent exited ${result.exitCode}`, logFile };
 	}
@@ -845,7 +849,7 @@ async function runSplitRaceResolveAgent(ctx, { ticket, upstream, decided, ourCom
 	]);
 
 	const leave = untrackedTicketFiles(ctx);
-	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, { stage: 'sync-resolve', difficulty: 'hard' });
+	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, resolveTurnOptions(ctx));
 	if (result.exitCode !== 0) {
 		return { ok: false, reason: `split-race resolve agent exited ${result.exitCode}`, logFile };
 	}
@@ -971,7 +975,7 @@ async function gateSyncVerify(ctx, { ticket, upstream, upstreamSha, mergeBase, o
 		`Upstream: ${upstream}`,
 		`Command: ${command}`,
 	]);
-	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, { stage: 'sync-resolve', difficulty: 'hard' });
+	const result = await agentRunner(opts.agent, prompt, repoRoot, logFile, resolveTurnOptions(ctx));
 	const changes = newRecords(before, statusRecords(repoRoot));
 	const fail = reason => {
 		// The caller's reset puts tracked files back; files the turn created are removed here, or the

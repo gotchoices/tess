@@ -334,6 +334,11 @@ export async function takeDistillStop(ticketsDir) {
 	return unlink(distillStopPath(ticketsDir)).then(() => true, () => false);
 }
 
+/** True when a stop has been asked for, leaving the request for `takeDistillStop` to act on. */
+export async function distillStopRequested(ticketsDir) {
+	return access(distillStopPath(ticketsDir)).then(() => true, () => false);
+}
+
 /** One inbox entry by file name, or null when `blocked/` holds no such ticket. */
 export async function readInboxEntry(ticketsDir, file, options) {
 	return (await readInbox(ticketsDir, options)).find(entry => entry.file === file) ?? null;
